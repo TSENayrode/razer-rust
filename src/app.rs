@@ -11,7 +11,6 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextureHandle, TextureOptions, Ui, Vec2,
 };
 
-use crate::audio::AudioState;
 use crate::devices::{DeviceDef, DeviceKind};
 use crate::layout::{self, LayoutInfo};
 use crate::macros::{self, Macro};
@@ -23,8 +22,6 @@ use crate::razer::{ButtonMap, DpiStage, Effect};
 use crate::reactive::{Frame as LedFrame, ReactiveTune, COLS, ROWS};
 use crate::worker::{ButtonSlot, Command, DeviceState, Event};
 
-/// Identifiant réservé du pseudo-appareil « Casque & micro » (audio Windows), hors appareils Razer.
-const HEADSET_ID: u16 = 0xFFFF;
 /// Identifiant réservé du pseudo-appareil « Macros » (raccourcis clavier), hors appareils Razer.
 const MACROS_ID: u16 = 0xFFFE;
 /// Identifiant réservé de l'écran de recherche de connexion (aucun appareil Razer détecté).
@@ -416,18 +413,6 @@ pub struct App {
     welcome: bool,
     toast: Option<Toast>,
     started: bool,
-    // -- Casque & micro (audio Windows) --
-    audio: Option<AudioState>,
-    /// Valeurs en cours d'édition : [0] sortie (casque), [1] entrée (micro), de 0 à 1.
-    audio_vol: [f32; 2],
-    audio_mute: [bool; 2],
-    audio_dragging: [bool; 2],
-    /// Balance gauche / droite de la sortie (-1 à +1 ; 0 = centré).
-    audio_balance: f32,
-    audio_bal_dragging: bool,
-    /// Vumètre du micro : niveau affiché (avec retombée progressive) et fenêtre d'affichage active.
-    mic_level: f32,
-    mic_watch: bool,
     // -- Clavier : aperçu en direct de l'image réactive --
     live_frame: Option<LedFrame>,
     // -- Snap Tap logiciel (la dernière enfoncée des touches choisies est prioritaire), désactivé au démarrage --
@@ -502,20 +487,16 @@ impl App {
             .ok()
             .and_then(|v| {
                 let v = v.trim();
-                if v.eq_ignore_ascii_case("casque") {
-                    Some(HEADSET_ID)
-                } else if v.eq_ignore_ascii_case("macros") {
+                if v.eq_ignore_ascii_case("macros") {
                     Some(MACROS_ID)
                 } else {
                     u16::from_str_radix(v.trim_start_matches("0x"), 16).ok()
                 }
             })
-            .filter(|pid| {
-                *pid == HEADSET_ID || *pid == MACROS_ID || crate::devices::all().iter().any(|d| d.pid == *pid)
-            });
+            .filter(|pid| *pid == MACROS_ID || crate::devices::all().iter().any(|d| d.pid == *pid));
         let welcome = env_selected.is_none();
         let selected = env_selected.unwrap_or(crate::devices::BASILISK.pid);
-        let profile_names = if selected == HEADSET_ID || selected == MACROS_ID { Vec::new() } else { profiles::list(selected) };
+        let profile_names = if selected == MACROS_ID { Vec::new() } else { profiles::list(selected) };
         // Profils RGB par jeu enregistrés (fichier %APPDATA%\RazerRust\rgb_profiles.json).
         let rgb_file = rgbprofiles::load();
         let (rgb_auto_init, rgb_profiles_init) = (rgb_file.auto, rgb_file.profiles);
@@ -532,14 +513,6 @@ impl App {
             welcome,
             toast: None,
             started: false,
-            audio: None,
-            audio_vol: [0.5, 0.8],
-            audio_mute: [false, false],
-            audio_dragging: [false, false],
-            audio_balance: 0.0,
-            audio_bal_dragging: false,
-            mic_level: 0.0,
-            mic_watch: false,
             live_frame: None,
             snap_tap: false,
             snap_scans: crate::reactive::SNAP_SCANS_DEFAULT.to_vec(),
@@ -580,7 +553,7 @@ impl App {
         self.selected = pid;
         self.welcome = false;
         // La carte « Profils » affiche les profils enregistrés sur disque pour cet appareil.
-        self.profile_names = if pid == HEADSET_ID || pid == MACROS_ID { Vec::new() } else { profiles::list(pid) };
+        self.profile_names = if pid == MACROS_ID { Vec::new() } else { profiles::list(pid) };
         self.confirm_delete = None;
         self.confirm_macro_delete = None;
     }
@@ -591,7 +564,7 @@ impl App {
     fn on_presence(&mut self, list: Vec<u16>) {
         let was_empty = self.present.is_empty();
         self.present = list;
-        let on_tool = self.selected == HEADSET_ID || self.selected == MACROS_ID;
+        let on_tool = self.selected == MACROS_ID;
         if self.present.is_empty() {
             if !on_tool {
                 self.welcome = true;
@@ -662,26 +635,6 @@ impl App {
                 }
                 Event::ReactiveFrame(frame) => {
                     self.live_frame = Some(frame);
-                }
-                Event::Audio(a) => {
-                    // Ne pas remettre le curseur à sa place pendant que l'utilisateur le déplace.
-                    for i in 0..2 {
-                        let ep = if i == 0 { &a.output } else { &a.input };
-                        if let Some(Ok(ep)) = ep {
-                            if !self.audio_dragging[i] {
-                                self.audio_vol[i] = ep.volume.clamp(0.0, 1.0);
-                                self.audio_mute[i] = ep.mute;
-                            }
-                            if i == 0 && !self.audio_bal_dragging {
-                                self.audio_balance = ep.balance.clamp(-1.0, 1.0);
-                            }
-                        }
-                    }
-                    self.audio = Some(a);
-                }
-                Event::MicLevel(level) => {
-                    // Le vumètre monte instantanément ; sa retombée est arrondie à l'image suivante.
-                    self.mic_level = self.mic_level.max(level.clamp(0.0, 1.0));
                 }
                 Event::Macros(list) => self.macros = list,
                 Event::MacroRecording(on) => {
@@ -1560,31 +1513,6 @@ fn macro_hotkey_text(hotkey: u16) -> String {
         macros::hotkey_label(hotkey).to_string()
     }
 }
-/// Libellé lisible d'une balance : « Centré », « 40 % à gauche », « 25 % à droite ».
-fn balance_label(b: f32) -> String {
-    if b.abs() < 0.01 {
-        "Centré".to_string()
-    } else if b < 0.0 {
-        format!("{} % à gauche", (-b * 100.0).round() as u32)
-    } else {
-        format!("{} % à droite", (b * 100.0).round() as u32)
-    }
-}
-
-/// Nom court d'une sortie audio pour les boutons de choix :
-/// « Casque (Realtek(R) Audio) » → « Casque · Realtek », « Haut-parleurs (THX Spatial) » → « Haut-parleurs · THX Spatial ».
-fn short_output(name: &str) -> String {
-    match name.split_once(" (") {
-        Some((dev, rest)) => {
-            let vendor = rest.trim_end_matches(')');
-            let vendor = vendor.split(" Audio").next().unwrap_or(vendor).replace("(R)", "");
-            let vendor = vendor.trim();
-            if vendor.is_empty() { dev.to_string() } else { format!("{dev} · {vendor}") }
-        }
-        None => name.to_string(),
-    }
-}
-
 /// Niveau de batterie à signaler comme faible (≤ 20 %, hors charge) : sert aux pastilles d'alerte.
 fn battery_low(state: &DeviceState) -> Option<u8> {
     let charging = matches!(state.charging, Some(Ok(true)));
@@ -1592,20 +1520,6 @@ fn battery_low(state: &DeviceState) -> Option<u8> {
         Some(Ok(level)) if !charging && level <= crate::worker::BATT_LOW => Some(level),
         _ => None,
     }
-}
-
-/// Bouton « puce » avec une infobulle au survol (par exemple le nom complet d'une sortie audio).
-fn chip_hover(ui: &mut Ui, label: &str, selected: bool, hover: &str) -> bool {
-    let text = RichText::new(label)
-        .size(13.0)
-        .color(if selected { BG } else { TEXT_SOFT })
-        .strong();
-    let btn = egui::Button::new(text)
-        .fill(if selected { ACCENT } else { CHIP_BG })
-        .stroke(if selected { Stroke::NONE } else { Stroke::new(1.0, CARD_BORDER) })
-        .corner_radius(15.0)
-        .min_size(Vec2::new(0.0, 30.0));
-    ui.add(btn).on_hover_text(hover.to_string()).clicked()
 }
 
 /// Bouton « puce » : plein vert quand sélectionné.
@@ -2183,12 +2097,6 @@ impl App {
                 ui.add_space(8.0);
                 section_label(ui, "OUTILS");
                 ui.add_space(4.0);
-                // Pseudo-appareil « Casque & micro » : volume / sourdine de Windows.
-                let audio_ok = matches!(&self.audio, Some(a) if matches!(&a.output, Some(Ok(_))));
-                if device_row(ui, "Casque & micro", "Audio Windows · volume", audio_ok, !self.welcome && self.selected == HEADSET_ID).clicked() {
-                    clicked = Some(HEADSET_ID);
-                }
-                ui.add_space(6.0);
                 // Pseudo-appareil « Macros » : raccourcis clavier F6–F12.
                 let macros_sub = if self.macro_recording {
                     "Enregistrement en cours…".to_string()
@@ -2230,22 +2138,9 @@ impl App {
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(26)))
             .show(root, |ui| {
                 let pid = self.selected;
-                // Le niveau du micro n'est lu en continu que lorsque la vue « Casque & micro » est affichée.
-                let watch_mic = !self.welcome && pid == HEADSET_ID;
-                if watch_mic != self.mic_watch {
-                    self.mic_watch = watch_mic;
-                    if !watch_mic {
-                        self.mic_level = 0.0;
-                    }
-                    self.send(Command::WatchMic { on: watch_mic });
-                }
                 // Aucun appareil Razer détecté : rien de l'installation d'origine, seulement la recherche.
                 if self.welcome {
                     self.welcome_panel(ui);
-                    return;
-                }
-                if pid == HEADSET_ID {
-                    self.headset_panel(ui);
                     return;
                 }
                 if pid == MACROS_ID {
@@ -2374,7 +2269,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Pas de matériel Razer ? « Casque & micro » et « Macros », dans la colonne de gauche, fonctionnent avec n'importe quel PC.",
+                        "Pas de matériel Razer ? « Macros », dans la colonne de gauche, fonctionne avec n'importe quel PC.",
                     )
                     .size(13.0)
                     .color(MUTED),
@@ -3441,233 +3336,6 @@ impl App {
         }
     }
 
-    // -- Casque & micro (audio Windows) --
-    /// Panneau principal de la vue « Casque & micro » : sortie utilisée, volume, sourdine, balance et niveau du micro.
-    fn headset_panel(&mut self, ui: &mut Ui) {
-        let audio_ok = matches!(&self.audio, Some(a)
-            if matches!(&a.output, Some(Ok(_))) || matches!(&a.input, Some(Ok(_))));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Casque & micro").size(22.0).strong().color(TEXT));
-            ui.add_space(4.0);
-            pill(ui, "AUDIO WINDOWS", TEXT_SOFT, CHIP_BG, CARD_BORDER);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Actualiser").size(12.5).color(TEXT_SOFT))
-                            .fill(CHIP_BG)
-                            .stroke(Stroke::new(1.0, CARD_BORDER))
-                            .corner_radius(10.0),
-                    )
-                    .on_hover_text("Relire le volume et la sourdine de Windows")
-                    .clicked()
-                {
-                    self.send(Command::Refresh);
-                }
-                ui.add_space(4.0);
-                if audio_ok {
-                    pill(ui, "Connecté", ACCENT, ACCENT_DARK, ACCENT_BORDER);
-                } else {
-                    pill(ui, "Non détecté", MUTED, CHIP_BG, CARD_BORDER);
-                }
-            });
-        });
-        ui.add_space(14.0);
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            self.headset_view(ui);
-        });
-    }
-
-    /// Vue « Casque & micro » : sortie audio utilisée, volume / sourdine / balance du casque,
-    /// volume / sourdine et niveau en direct du micro.
-    fn headset_view(&mut self, ui: &mut Ui) {
-        let audio = self.audio.clone();
-        if audio.is_none() {
-            card(ui, |ui| {
-                ui.add_space(8.0);
-                ui.label(RichText::new("Lecture de l'audio Windows…").size(13.0).color(MUTED));
-                ui.add_space(8.0);
-            });
-            return;
-        }
-        let audio = audio.unwrap();
-
-        // Choix de la sortie par défaut : utile seulement s'il y a plusieurs sorties actives
-        // (casque, haut-parleurs, sortie virtuelle THX…).
-        let out_id = audio
-            .output
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .map(|e| e.id.clone())
-            .unwrap_or_default();
-        if audio.outputs.len() > 1 {
-            card(ui, |ui| {
-                section_label(ui, "SORTIE AUDIO UTILISÉE");
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Choisissez ce que vous voulez entendre (casque, haut-parleurs, sortie virtuelle). C'est le même réglage que la sortie par défaut de Windows, fait d'un clic ici.")
-                        .size(12.5)
-                        .color(TEXT_SOFT),
-                );
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for dev in &audio.outputs {
-                        let selected = dev.id == out_id;
-                        if chip_hover(ui, &short_output(&dev.name), selected, &dev.name) && !selected {
-                            self.send(Command::SetOutput { id: dev.id.clone() });
-                        }
-                    }
-                });
-            });
-            ui.add_space(10.0);
-        }
-
-        card(ui, |ui| {
-            section_label(ui, "CASQUE · SORTIE AUDIO");
-            ui.add_space(6.0);
-            match &audio.output {
-                Some(Ok(ep)) => {
-                    let name = ep.name.clone();
-                    let stereo = ep.stereo;
-                    ui.label(RichText::new(name).size(13.0).color(TEXT_SOFT));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Volume").size(12.5).color(TEXT_SOFT));
-                        let r = ui.add(
-                            egui::Slider::new(&mut self.audio_vol[0], 0.0..=1.0)
-                                .show_value(false)
-                                .trailing_fill(true)
-                                .custom_formatter(|v, _| format!("{} %", (v * 100.0).round() as u32)),
-                        );
-                        ui.label(RichText::new(format!("{} %", (self.audio_vol[0] * 100.0).round() as u32)).size(14.0).strong().color(TEXT));
-                        self.audio_dragging[0] = r.dragged();
-                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                            self.audio_dragging[0] = false;
-                            self.send(Command::SetVolume { input: false, volume: self.audio_vol[0] });
-                        }
-                    });
-                    if stereo {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Balance").size(12.5).color(TEXT_SOFT));
-                            let r = ui.add(
-                                egui::Slider::new(&mut self.audio_balance, -1.0..=1.0)
-                                    .show_value(false)
-                                    .trailing_fill(true),
-                            );
-                            self.audio_bal_dragging = r.dragged();
-                            let b = self.audio_balance;
-                            ui.label(RichText::new(balance_label(b)).size(12.5).color(if b.abs() < 0.01 { MUTED } else { TEXT }));
-                            if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                                self.audio_bal_dragging = false;
-                                self.send(Command::SetBalance { balance: b });
-                            }
-                        });
-                    }
-                    ui.add_space(6.0);
-                    let muted = self.audio_mute[0];
-                    if chip(ui, if muted { "Son coupé · rétablir" } else { "Couper le son du casque" }, muted) {
-                        self.audio_mute[0] = !muted;
-                        self.send(Command::SetMute { input: false, mute: !muted });
-                    }
-                }
-                Some(Err(e)) => {
-                    error_line(ui, "Aucune sortie audio contrôlable");
-                    ui.label(RichText::new(e).size(11.5).color(MUTED));
-                }
-                None => {}
-            }
-        });
-        ui.add_space(10.0);
-
-        // Retombée douce du vumètre entre deux mesures (le worker en envoie environ 14 par seconde).
-        let dt = ui.input(|i| i.stable_dt).min(0.1);
-        self.mic_level = (self.mic_level - dt * 1.6).max(0.0);
-
-        card(ui, |ui| {
-            section_label(ui, "MICRO · ENTRÉE AUDIO");
-            ui.add_space(6.0);
-            match &audio.input {
-                Some(Ok(ep)) => {
-                    let name = ep.name.clone();
-                    ui.label(RichText::new(name).size(13.0).color(TEXT_SOFT));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Volume").size(12.5).color(TEXT_SOFT));
-                        let r = ui.add(
-                            egui::Slider::new(&mut self.audio_vol[1], 0.0..=1.0)
-                                .show_value(false)
-                                .trailing_fill(true)
-                                .custom_formatter(|v, _| format!("{} %", (v * 100.0).round() as u32)),
-                        );
-                        ui.label(RichText::new(format!("{} %", (self.audio_vol[1] * 100.0).round() as u32)).size(14.0).strong().color(TEXT));
-                        self.audio_dragging[1] = r.dragged();
-                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                            self.audio_dragging[1] = false;
-                            self.send(Command::SetVolume { input: true, volume: self.audio_vol[1] });
-                        }
-                    });
-                    ui.add_space(8.0);
-                    // Vumètre : barre qui suit le niveau du micro pour vérifier qu'il capte bien la voix.
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Niveau").size(12.5).color(TEXT_SOFT));
-                        let w = (ui.available_width() - 150.0).clamp(80.0, 300.0);
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 10.0), Sense::hover());
-                        let frac = self.mic_level.sqrt().clamp(0.0, 1.0);
-                        let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(0x0E, 0x12, 0x16));
-                        if frac > 0.015 {
-                            let mut fill = rect;
-                            fill.set_width((rect.width() * frac).max(10.0));
-                            let color = if frac > 0.88 {
-                                DANGER
-                            } else if frac > 0.68 {
-                                WARN
-                            } else {
-                                ACCENT
-                            };
-                            p.rect_filled(fill, CornerRadius::same(5), color);
-                        }
-                        let muted = self.audio_mute[1];
-                        let state = if muted {
-                            "Micro coupé"
-                        } else if self.mic_level > 0.02 {
-                            "Son détecté"
-                        } else {
-                            "Parlez pour tester"
-                        };
-                        ui.label(RichText::new(state).size(11.5).color(if self.mic_level > 0.02 && !muted { ACCENT } else { MUTED }));
-                    });
-                    ui.add_space(6.0);
-                    let muted = self.audio_mute[1];
-                    if chip(ui, if muted { "Micro coupé · réactiver" } else { "Couper le micro" }, muted) {
-                        self.audio_mute[1] = !muted;
-                        self.send(Command::SetMute { input: true, mute: !muted });
-                    }
-                }
-                Some(Err(e)) => {
-                    error_line(ui, "Aucune entrée micro contrôlable");
-                    ui.label(RichText::new(e).size(11.5).color(MUTED));
-                }
-                None => {}
-            }
-        });
-        ui.add_space(10.0);
-
-        card(ui, |ui| {
-            section_label(ui, "BASSES, ÉGALISEUR ET EFFETS");
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Le choix de la sortie, le volume, la sourdine, la balance et le niveau du micro ci-dessus agissent directement sur le son de Windows, quel que soit le casque. En revanche, les basses, l'égaliseur, le mode « jeu / film / musique » et les effets surround sont calculés par le pilote du casque (Realtek Audio Console, THX Spatial ou l'application Razer) : une application légère et sans droits administrateur ne peut pas les piloter. Ils restent à régler dans ce logiciel-là.")
-                    .size(12.5)
-                    .color(TEXT_SOFT),
-            );
-            ui.add_space(8.0);
-            if action_button(ui, "Ouvrir les réglages audio de Windows", false) {
-                let _ = std::process::Command::new("control.exe").arg("mmsys.cpl").spawn();
-            }
-        });
-    }
     // -- Éclairage (commun souris / clavier) --
     fn lighting_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
         let pid = def.pid;

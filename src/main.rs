@@ -6,7 +6,6 @@
 //! `razer-rust --probe` : diagnostic en lecture seule dans la console (aucune fenêtre).
 
 mod app;
-mod audio;
 mod devices;
 mod hid;
 mod layout;
@@ -118,28 +117,6 @@ fn probe() {
     }
 
     println!();
-    println!("== Audio Windows (périphériques par défaut) ==");
-    audio::init();
-    match audio::read(audio::OUTPUT) {
-        Ok(e) => println!(
-            "  sortie : {} · volume {} % · {}",
-            e.name,
-            (e.volume * 100.0).round() as u32,
-            if e.mute { "muet" } else { "son actif" }
-        ),
-        Err(e) => println!("  sortie : erreur ({e})"),
-    }
-    match audio::read(audio::INPUT) {
-        Ok(e) => println!(
-            "  micro  : {} · volume {} % · {}",
-            e.name,
-            (e.volume * 100.0).round() as u32,
-            if e.mute { "muet" } else { "son actif" }
-        ),
-        Err(e) => println!("  micro  : erreur ({e})"),
-    }
-    let outputs: Vec<String> = audio::list_outputs().into_iter().map(|d| d.name).collect();
-    println!("  sorties actives : {}", outputs.join(" | "));
     println!("  profils : {}", profiles::dir().display());
     println!("  macros  : {}", profiles::app_dir().join("macros.json").display());
     for def in devices::all() {
@@ -148,7 +125,6 @@ fn probe() {
             println!("    {:04X} : {} (dernier : {:?})", def.pid, names.join(", "), profiles::last_name(def.pid));
         }
     }
-    audio::uninit();
 }
 
 /// Test de bout en bout du worker (sans fenêtre) : lectures puis écritures neutres.
@@ -199,14 +175,12 @@ fn selftest() {
     let (ev_tx, ev_rx) = mpsc::channel();
     worker::spawn(cmd_rx, ev_tx);
 
-    #[allow(clippy::too_many_arguments)]
     fn collect(
         label: &str,
         budget: Duration,
         rx: &mpsc::Receiver<Event>,
         last_active: &mut u8,
         last_stages: &mut Vec<razer::DpiStage>,
-        audio_seen: &mut Option<audio::AudioState>,
     ) {
         println!("--- {label} ---");
         let start = Instant::now();
@@ -233,10 +207,6 @@ fn selftest() {
                 Ok(Event::ReactiveFrame(_frame)) => {
                     last_event = Instant::now();
                 }
-                Ok(Event::Audio(a)) => {
-                    last_event = Instant::now();
-                    *audio_seen = Some(a);
-                }
                 Ok(Event::Macros(list)) => {
                     last_event = Instant::now();
                     println!("  macros : {} enregistrée(s)", list.len());
@@ -246,9 +216,6 @@ fn selftest() {
                     println!("  enregistrement de macro : {}", if on { "en cours" } else { "arrêté" });
                 }
                 Ok(Event::SnapKey { .. }) | Ok(Event::UiSync(_)) => {
-                    last_event = Instant::now();
-                }
-                Ok(Event::MicLevel(_)) => {
                     last_event = Instant::now();
                 }
                 Err(_) => {
@@ -262,8 +229,7 @@ fn selftest() {
 
     let mut last_stages: Vec<razer::DpiStage> = Vec::new();
     let mut last_active: u8 = 0;
-    let mut audio_seen: Option<audio::AudioState> = None;
-    collect("état initial", Duration::from_secs(8), &ev_rx, &mut last_active, &mut last_stages, &mut audio_seen);
+    collect("état initial", Duration::from_secs(8), &ev_rx, &mut last_active, &mut last_stages);
 
     let mouse = devices::BASILISK.pid;
     let keyboard = devices::HUNTSMAN.pid;
@@ -282,20 +248,7 @@ fn selftest() {
     ];
     for (label, cmd) in steps {
         let _ = cmd_tx.send(cmd);
-        collect(label, Duration::from_secs(4), &ev_rx, &mut last_active, &mut last_stages, &mut audio_seen);
-    }
-    let current_out = audio_seen
-        .as_ref()
-        .and_then(|a| a.output.as_ref())
-        .and_then(|r| r.as_ref().ok())
-        .map(|e| e.volume);
-    if let Some(vol) = current_out {
-        println!("--- audio : ré-application du volume de sortie actuel ({:.0} %) ---", vol * 100.0);
-        let _ = cmd_tx.send(Command::SetVolume { input: false, volume: vol });
-        collect("audio volume (identique)", Duration::from_secs(3), &ev_rx, &mut last_active, &mut last_stages, &mut audio_seen);
-        if let Some(Ok(a)) = audio_seen.as_ref().and_then(|a| a.output.as_ref()) {
-            println!("  sortie relue : {} · {:.0} % · muet={} · inchangée={}", a.name, a.volume * 100.0, a.mute, (a.volume - vol).abs() < 0.02);
-        }
+        collect(label, Duration::from_secs(4), &ev_rx, &mut last_active, &mut last_stages);
     }
     // Profils : aller-retour sur disque (sans rien appliquer à l'appareil).
     println!("--- profils : enregistrer / relire / supprimer un essai ---");
@@ -310,7 +263,7 @@ fn selftest() {
     }
     if !last_stages.is_empty() {
         let _ = cmd_tx.send(Command::SetDpiStages { pid: mouse, active: last_active, stages: last_stages.clone() });
-        collect("ré-application des étages DPI (identiques)", Duration::from_secs(4), &ev_rx, &mut last_active, &mut last_stages, &mut audio_seen);
+        collect("ré-application des étages DPI (identiques)", Duration::from_secs(4), &ev_rx, &mut last_active, &mut last_stages);
     }
     // Image personnalisée envoyée directement au clavier : touche A en vert, S en bleu, pendant 1,5 s.
     println!("--- image personnalisée (touches A et S allumées) ---");

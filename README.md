@@ -16,7 +16,6 @@
 | **Snap Tap** | Dernier appui prioritaire entre **les touches au choix** (deux par défaut : les positions physiques **A / D** du clavier, affichées Q / D en AZERTY ; jusqu'à **8 touches**) ; si une autre touche surveillée est toujours tenue quand on relâche la touche prioritaire, la plus récente **reprend la main automatiquement** |
 | **Profils RGB par jeu** | Une **couleur par touche**, peinte à la main sur un mini-clavier, affichée automatiquement sur le clavier quand le jeu associé est au premier plan ; l'effet d'éclairage choisi revient quand on le quitte |
 | **Macros** | Enregistrement d'une suite de touches avec ses délais, lecture fidèle depuis l'application ou par un **raccourci global F6–F12** |
-| **Casque & micro** | Choix de la sortie audio utilisée, volume, sourdine et **balance gauche / droite** du casque, volume, sourdine et **niveau en direct** du micro (voir la limite honnête plus bas) |
 | **Produits Razer détectés** | Tout autre produit Razer branché est reconnu automatiquement et listé avec un **schéma vectoriel générique** |
 | **Profils** | Enregistrement des réglages complets de chaque appareil, application en un clic, ré-application automatique du dernier profil au démarrage |
 | **Arrière-plan** | La croix de la fenêtre **détruit toute l'interface** (fenêtre, moteur graphique, textures) et Razer-Rust continue seul près de l'horloge, sans processeur ni mémoire gaspillés : réactif, Snap Tap, macros et profils RGB par jeu restent actifs ; clic sur l'icône pour rouvrir, clic droit pour quitter |
@@ -90,19 +89,10 @@ Razer-Rust peut colorer le clavier **touche par touche** selon le jeu au premier
 
 ![Aperçu — macros](artifacts/macros.png)
 
-### Casque & micro
-
-L'onglet **Casque & micro** pilote directement le son de Windows, quel que soit le modèle de casque :
-
-- **Sortie audio utilisée** : quand plusieurs sorties sont actives (casque, haut-parleurs, sortie virtuelle THX…), des boutons permettent de choisir celle qu'on veut entendre d'un clic. C'est le même réglage que la sortie par défaut de Windows.
-- **Casque** : volume, sourdine et **balance gauche / droite** (curseur « Balance », de 100 % à gauche à 100 % à droite, « Centré » au milieu).
-- **Micro** : volume, sourdine et **vumètre** (barre de niveau qui suit la voix en direct pour vérifier que le micro capte bien ; il passe au vert, à l'orange puis au rouge quand le son sature).
-
-**Limite honnête (dont le boost de basses)** : Windows n'offre pas d'API générique pour régler les basses (y compris un simple « boost de basses »), l'égaliseur, le mode « jeu / film / musique » ou les effets surround d'un casque — cela dépend du pilote et de l'application du fabricant (Realtek Audio Console, THX Spatial, application Razer, ou Equalizer APO pour un égaliseur système). Razer-Rust ne propose donc **pas de faux égaliseur** : la carte l'explique et un bouton **« Ouvrir les réglages audio de Windows »** ouvre `control.exe mmsys.cpl`.
 
 ### Écran de recherche de connexion
 
-Au lancement, tant qu'aucun appareil Razer n'est détecté, la fenêtre ne montre **rien de l'installation d'origine** : ni la Basilisk, ni le Huntsman, ni leurs photos. À la place, un écran de **recherche de connexion** explique comment brancher un appareil (câble USB ou récepteur sans fil 2,4 GHz, puis l'allumer), rappelle les appareils pris en charge et propose « Rechercher maintenant ». La recherche est de toute façon automatique : dès qu'un appareil Razer est reconnu, sa page s'ouvre toute seule ; s'il n'y en a plus aucun, l'écran de recherche revient. « Casque & micro » et « Macros », eux, fonctionnent sur n'importe quel PC, avec ou sans matériel Razer.
+Au lancement, tant qu'aucun appareil Razer n'est détecté, la fenêtre ne montre **rien de l'installation d'origine** : ni la Basilisk, ni le Huntsman, ni leurs photos. À la place, un écran de **recherche de connexion** explique comment brancher un appareil (câble USB ou récepteur sans fil 2,4 GHz, puis l'allumer), rappelle les appareils pris en charge et propose « Rechercher maintenant ». La recherche est de toute façon automatique : dès qu'un appareil Razer est reconnu, sa page s'ouvre toute seule ; s'il n'y en a plus aucun, l'écran de recherche revient. « Macros », lui, fonctionne sur n'importe quel PC, avec ou sans matériel Razer.
 
 ### Produits Razer détectés
 
@@ -155,7 +145,7 @@ Razer-Rust se comporte comme les applications Razer : **fermer la fenêtre ne l'
 | Commande | Rôle |
 |---|---|
 | `razer-rust.exe` | Interface graphique |
-| `razer-rust.exe --probe` | Diagnostic en lecture seule dans la console : interfaces HID, mode, batterie, DPI, étages, taux de sondage, boutons, luminosité, audio Windows, emplacements des profils et macros |
+| `razer-rust.exe --probe` | Diagnostic en lecture seule dans la console : interfaces HID, mode, batterie, DPI, étages, taux de sondage, boutons, luminosité, emplacements des profils et macros |
 | `razer-rust.exe --selftest` | Test de bout en bout du moteur (lectures puis écritures neutres) |
 | `razer-rust.exe --check-update` | Vérifie la dernière Release GitHub (ajoutez `--download` pour récupérer le fichier) |
 
@@ -163,7 +153,7 @@ Variables d'environnement (les noms `RAZER_LITE_*` sont conservés pour la compa
 
 | Variable | Effet |
 |---|---|
-| `RAZER_LITE_SELECT=00b9` (ou `0257`, `casque`, `macros`) | Appareil affiché au démarrage |
+| `RAZER_LITE_SELECT=00b9` (ou `0257`, `macros`) | Appareil affiché au démarrage |
 | `RAZER_LITE_SCHEMA=1` | Force les schémas vectoriels à la place des photos |
 
 ## Vos données
@@ -215,28 +205,27 @@ cargo build --release     # exécutable dans target\release\razer-rust.exe
 cargo test --release      # tests (moteur réactif, heatmap progressive, Snap Tap multi-touches, lissage de la batterie, calculateur de piles et autonomie calculée, appui long souris, profils RGB par jeu, dispositions, macros, versions, icône de notification)
 ```
 
-- **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, audio Core Audio, WinHTTP, crochet clavier), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,5 Mo.
+- **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, WinHTTP, crochet clavier), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,5 Mo.
 - `src/razer.rs` : protocole HID Razer (feature reports 91 octets, CRC XOR, 3 tentatives).
 - `src/devices.rs` : registre des appareils (Basilisk et Huntsman gérés en détail) et découverte automatique des autres produits Razer.
-- `src/worker.rs` : thread unique qui pilote les appareils (dont le lissage de la batterie, l'alerte batterie faible et le compteur des piles), l'audio, le réactif (prioritaire : la souris n'est plus interrogée pendant), le Snap Tap, les macros, les profils et les profils RGB par jeu (jeu au premier plan, changement de profil) ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
+- `src/worker.rs` : thread unique qui pilote les appareils (dont le lissage de la batterie, l'alerte batterie faible et le compteur des piles), le réactif (prioritaire : la souris n'est plus interrogée pendant), le Snap Tap, les macros, les profils et les profils RGB par jeu (jeu au premier plan, changement de profil) ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
 - `src/reactive.rs` : crochets bas niveau clavier (`WH_KEYBOARD_LL`) et souris (`WH_MOUSE_LL`) : moteur du réactif (matrice 5 × 15, codes scan physiques, heatmap progressive, couleur aléatoire ou fixe), Snap Tap logiciel (jusqu'à 8 touches, pile des touches tenues, réinjection des touches), lecture des raccourcis de macros, image personnalisée pour les profils RGB et appui long des boutons de la souris (machine à états testée : clic normal rejoué, raccourci déclenché une seule fois). Le rendu n'est envoyé que lorsque l'image change.
 - `src/piles.rs` : calculateur de piles rechargeables (capacité, autonomie calculée d'après la capacité, temps d'utilisation cumulé, estimation du pourcentage restant).
 - `src/mousehold.rs` : raccourcis sur appui long de la souris (seuil, actions multimédia ou macros, fichier `mouse_hold.json`).
 - `src/rgbprofiles.rs` : profils RGB par jeu (couleurs par touche, exécutable associé, fenêtre au premier plan et fenêtres ouvertes sous Windows).
 - `src/macros.rs` : stockage, enregistrement, lecture fidèle (codes scan, délais) et raccourcis F6–F12.
 - `src/layout.rs` : disposition réelle du clavier Windows (langue + touches), pour afficher les bonnes lettres sur le schéma.
-- `src/app.rs` : interface egui, écran de recherche de connexion, photos réelles, schémas vectoriels génériques, cartes de réglages, macros, casque et micro.
+- `src/app.rs` : interface egui, écran de recherche de connexion, photos réelles, schémas vectoriels génériques, cartes de réglages, macros.
 - `src/update.rs` : vérification des Releases GitHub et téléchargement (WinHTTP).
 - `src/tray.rs` : icône près de l'horloge (clic gauche = rouvrir, clic droit = Ouvrir / Quitter, bulle d'information, notifications Windows comme l'alerte batterie faible, recréation si l'explorateur redémarre) et instance unique (relance de l'exécutable = réafficher la fenêtre).
 - `src/profiles.rs` : profils JSON dans `%APPDATA%\RazerRust\profiles`, reprise unique de l'ancien dossier.
-- `src/audio.rs`, `src/hid.rs` : audio Core Audio (volume, sourdine, balance, choix de la sortie par défaut et niveau du micro), énumération HID et noms de produits.
+- `src/hid.rs` : énumération HID et noms de produits.
 - `build.rs`, `tools/make-icon.mjs`, `assets/icon.png`, `assets/icon.ico` : icône (génération, incorporation dans l'exécutable, fenêtre, installateur).
 - `installer/razer-rust.iss`, `.github/workflows/release.yml` : installateur Inno Setup et publication automatique.
 
 ## Crédits et limites
 
 - **Images produit © Razer**, utilisées uniquement pour illustrer vos appareils dans l'interface (Basilisk V3 X HyperSpeed, Huntsman Mini). Elles sont intégrées à l'exécutable. Les repères numérotés, les lettres de votre disposition et l'aperçu en direct sont ajoutés par Razer-Rust. Les visuels officiels du Huntsman Mini étant publiés en QWERTY, les lettres sont redessinées par-dessus la photo selon la disposition de votre PC.
-- **Casque, basses et égaliseur** : le choix de la sortie, le volume, la sourdine, la balance et le niveau du micro sont pilotés via Core Audio ; le boost de basses, l'égaliseur et les effets surround ne sont pas pilotables par une API Windows générique (voir « Casque & micro »).
 - **Batterie de la souris** : le pourcentage est calculé par le firmware de la souris pour des piles alcalines ; avec des piles rechargeables il reste approximatif. Razer-Rust filtre les bonds isolés et propose un calculateur par temps d'utilisation (voir « Batterie et piles rechargeables »), mais ne peut pas lire la tension réelle.
 - **Profils RGB par jeu** : les couleurs sont choisies à la main, touche par touche ; Razer-Rust ne lit pas les raccourcis configurés dans les jeux. Un profil s'applique quand l'exécutable associé est au premier plan (jeu en plein écran ou en fenêtre active).
 - **Snap Tap** : le firmware du Huntsman Mini ne le gère pas ; Razer-Rust l'émule par logiciel sur les touches choisies (deux par défaut : positions physiques A / D, jusqu'à huit) et doit donc rester ouvert.

@@ -6,7 +6,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::audio::{self, AudioState};
 use crate::devices::{self, by_pid, DeviceDef, DeviceKind};
 use crate::hid::enumerate_hid;
 use crate::macros::{self, Macro, MacroEvent};
@@ -22,10 +21,6 @@ use crate::tray;
 const AUTO_REFRESH: Duration = Duration::from_secs(8);
 /// Sondage léger de l'étage DPI actif : le bouton DPI physique est pris en compte en moins d'une seconde.
 const DPI_WATCH: Duration = Duration::from_millis(650);
-/// Relecture du volume / muet du casque et du micro (pour suivre les changements faits ailleurs).
-const AUDIO_POLL: Duration = Duration::from_secs(3);
-/// Cadence de lecture du niveau du micro quand le vumètre est affiché (environ 14 fois par seconde).
-const MIC_POLL: Duration = Duration::from_millis(70);
 /// Alerte « batterie faible » : déclenchée à partir de ce niveau (%), effacée au retour à ce seuil (%).
 pub const BATT_LOW: u8 = 20;
 const BATT_OK: u8 = 25;
@@ -89,15 +84,6 @@ pub enum Command {
     MacroDelete { name: String },
     /// Change le raccourci de lecture d'une macro (0 = aucun).
     MacroSetHotkey { name: String, hotkey: u16 },
-    /// Casque / micro : volume (0 à 1) ou sourdine du périphérique audio par défaut de Windows.
-    SetVolume { input: bool, volume: f32 },
-    SetMute { input: bool, mute: bool },
-    /// Casque : choisit la sortie audio par défaut de Windows (id d'un périphérique de sortie).
-    SetOutput { id: String },
-    /// Casque : balance gauche / droite de la sortie par défaut (-1 à +1, 0 = centré).
-    SetBalance { balance: f32 },
-    /// Vrai quand l'interface affiche le vumètre du micro : son niveau est alors lu en continu.
-    WatchMic { on: bool },
     /// Applique un profil enregistré à un appareil.
     ApplyProfile { pid: u16, profile: Profile },
     /// Demande l'état gardé par le worker (réactif, Snap Tap) : renvoyé par `Event::UiSync`.
@@ -111,10 +97,6 @@ pub enum Event {
     Toast { ok: bool, text: String },
     /// Image actuellement affichée par le clavier en mode réactif (aperçu en direct du schéma).
     ReactiveFrame(Frame),
-    /// État du casque (sortie) et du micro (entrée).
-    Audio(AudioState),
-    /// Niveau instantané du micro par défaut (0 à 1), envoyé seulement quand le vumètre est affiché.
-    MicLevel(f32),
     /// Liste complète des macros enregistrées (après chargement ou modification).
     Macros(Vec<Macro>),
     /// Vrai quand un enregistrement de macro est en cours.
@@ -312,14 +294,6 @@ struct Worker {
     recording: Option<Recording>,
     /// Vrai tant que la touche de raccourci (F6–F12) est tenue : anti-répétition.
     hotkey_down: bool,
-    audio_ready: bool,
-    last_audio: Instant,
-    /// Dernière balance gauche / droite appliquée à la sortie (0 = centré), réappliquée après
-    /// chaque changement de volume car Windows remet alors les deux canaux au même niveau.
-    balance: f32,
-    /// Vrai quand l'interface affiche le vumètre du micro : le niveau est lu à cadence rapide.
-    mic_watch: bool,
-    last_mic: Instant,
     last_watch: Instant,
     watch_interval: Duration,
     /// Lissage de la batterie, par appareil.
@@ -350,9 +324,8 @@ struct Worker {
     /// Appui long sur les boutons de la souris : réglages et file des raccourcis déclenchés.
     hold: HoldCfg,
     hold_rx: Option<Receiver<(u8, HoldAction)>>,
-    /// Dernier état audio et dernière liste de présence *envoyés* à l'interface : on ne réveille la
-    /// fenêtre que si quelque chose change vraiment (volume, périphérique branché…), pas à chaque sondage.
-    audio_shown: Option<AudioState>,
+    /// Dernière liste de présence *envoyée* à l'interface : on ne réveille la fenêtre que si un
+    /// appareil est branché ou débranché, pas à chaque sondage.
     shown_present: Option<Vec<u16>>,
 }
 
@@ -680,11 +653,7 @@ impl Worker {
 
     fn handle(&mut self, cmd: Command) {
         match cmd {
-            Command::Refresh => {
-                self.refresh();
-                // Le bouton « Actualiser » de la vue Casque relit aussi le volume et la sourdine.
-                self.poll_audio();
-            }
+            Command::Refresh => self.refresh(),
             Command::SetDpi { pid, x, y } => {
                 let Some(def) = by_pid(pid) else { return };
                 let result = match self.device(pid) {
@@ -931,61 +900,6 @@ impl Worker {
                 }
             }
             Command::MacroSetHotkey { name, hotkey } => self.set_macro_hotkey(&name, hotkey),
-            Command::SetVolume { input, volume } => {
-                let flow = if input { audio::INPUT } else { audio::OUTPUT };
-                let r = if self.audio_ready {
-                    audio::set_volume(flow, volume).and_then(|()| {
-                        // Changer le volume maître remet les deux canaux au même niveau : on réapplique la balance.
-                        if input { Ok(()) } else { audio::apply_balance(audio::OUTPUT, self.balance) }
-                    })
-                } else {
-                    Err("audio Windows indisponible".to_string())
-                };
-                match r {
-                    Ok(()) => self.poll_audio(),
-                    Err(e) => self.toast(false, format!("Échec : {e}")),
-                }
-            }
-            Command::SetMute { input, mute } => {
-                let flow = if input { audio::INPUT } else { audio::OUTPUT };
-                let r = if self.audio_ready { audio::set_mute(flow, mute) } else { Err("audio Windows indisponible".to_string()) };
-                match r {
-                    Ok(()) => self.poll_audio(),
-                    Err(e) => self.toast(false, format!("Échec : {e}")),
-                }
-            }
-            Command::SetBalance { balance } => {
-                let b = balance.clamp(-1.0, 1.0);
-                self.balance = b;
-                let r = if self.audio_ready { audio::apply_balance(audio::OUTPUT, b) } else { Err("audio Windows indisponible".to_string()) };
-                match r {
-                    Ok(()) => self.poll_audio(),
-                    Err(e) => self.toast(false, format!("Échec : {e}")),
-                }
-            }
-            Command::SetOutput { id } => {
-                let r = if self.audio_ready { audio::set_default_output(&id) } else { Err("audio Windows indisponible".to_string()) };
-                match r {
-                    Ok(()) => {
-                        // La nouvelle sortie a sa propre balance : poll_audio la relit et la retient.
-                        let name = audio::read(audio::OUTPUT).map(|e| e.name).unwrap_or_else(|_| "nouvelle sortie".to_string());
-                        self.poll_audio();
-                        self.toast(true, format!("Sortie audio : {name}"));
-                    }
-                    Err(e) => self.toast(false, format!("Échec : {e}")),
-                }
-            }
-            Command::WatchMic { on } => {
-                self.mic_watch = on;
-                self.last_mic = Instant::now();
-                if !on {
-                    self.emit(Event::MicLevel(0.0));
-                } else if self.audio_ready {
-                    if let Ok(p) = audio::input_peak() {
-                        self.emit(Event::MicLevel(p));
-                    }
-                }
-            }
             Command::ApplyProfile { pid, profile } => self.apply_profile(pid, profile),
             Command::SyncUi => {
                 let sync = UiSync {
@@ -1212,30 +1126,6 @@ impl Worker {
         }
         // Souris endormie ou absente : on ralentit progressivement pour ne pas la réveiller sans cesse.
         self.watch_interval = if any_ok { DPI_WATCH } else { (self.watch_interval * 2).min(AUTO_REFRESH) };
-    }
-
-    /// Relit le volume / muet du casque et du micro, la liste des sorties, et prévient l'interface.
-    fn poll_audio(&mut self) {
-        if !self.audio_ready {
-            return;
-        }
-        let output = audio::read(audio::OUTPUT);
-        if let Ok(ep) = &output {
-            // La balance retenue suit toujours celle de la sortie par défaut (qui change de périphérique).
-            self.balance = ep.balance;
-        }
-        let state = AudioState {
-            output: Some(output),
-            input: Some(audio::read(audio::INPUT)),
-            outputs: audio::list_outputs(),
-        };
-        // Rien n'a bougé depuis le dernier envoi (cas courant au repos) : inutile de réveiller
-        // l'interface et de la redessiner pour rien.
-        if self.audio_shown.as_ref() == Some(&state) {
-            return;
-        }
-        self.audio_shown = Some(state.clone());
-        self.emit(Event::Audio(state));
     }
 
     /// Après une écriture : toast + relecture de l'appareil concerné.
@@ -1542,8 +1432,6 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
     thread::Builder::new()
         .name("razer-worker".into())
         .spawn(move || {
-            // Core Audio (casque / micro) : initialisé sur ce thread, qui en est le seul utilisateur.
-            let audio_ready = audio::init();
             // Le crochet clavier est installé une fois pour toutes : Snap Tap, raccourcis de macros et
             // mode réactif partagent la même file d'appuis, vidée à chaque tour de la boucle.
             reactive::start_hook();
@@ -1562,11 +1450,6 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                 macros: loaded,
                 recording: None,
                 hotkey_down: false,
-                audio_ready,
-                last_audio: Instant::now(),
-                balance: 0.0,
-                mic_watch: false,
-                last_mic: Instant::now(),
                 last_watch: Instant::now(),
                 watch_interval: DPI_WATCH,
                 batt_smooth: HashMap::new(),
@@ -1584,14 +1467,12 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                 last_game: Instant::now(),
                 hold: mousehold::load(),
                 hold_rx: reactive::take_hold_receiver(),
-                audio_shown: None,
                 shown_present: None,
             };
             // Les raccourcis d'appui long enregistrés sont actifs dès le démarrage (même sans fenêtre).
             let hold_cfg = worker.hold.clone();
             worker.apply_mouse_hold(hold_cfg);
             worker.emit(Event::Macros(worker.macros.clone()));
-            worker.poll_audio();
             worker.refresh();
             let mut last_refresh = Instant::now();
             loop {
@@ -1616,13 +1497,6 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                 }
                 if !reactive_on {
                     timeout = timeout.min(worker.watch_interval.saturating_sub(worker.last_watch.elapsed()));
-                }
-                if worker.audio_ready {
-                    timeout = timeout.min(AUDIO_POLL.saturating_sub(worker.last_audio.elapsed()));
-                }
-                if worker.mic_watch {
-                    // Vumètre affiché : le niveau du micro est relu souvent, sinon on ne se réveille pas pour lui.
-                    timeout = timeout.min(MIC_POLL.saturating_sub(worker.last_mic.elapsed()));
                 }
                 timeout = timeout.min(GAME_POLL.saturating_sub(worker.last_game.elapsed()));
                 let mut quit = false;
@@ -1661,16 +1535,6 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                     worker.last_game = now;
                     worker.check_game_profile();
                 }
-                if worker.audio_ready && worker.last_audio.elapsed() >= AUDIO_POLL {
-                    worker.last_audio = Instant::now();
-                    worker.poll_audio();
-                }
-                if worker.audio_ready && worker.mic_watch && worker.last_mic.elapsed() >= MIC_POLL {
-                    worker.last_mic = Instant::now();
-                    if let Ok(peak) = audio::input_peak() {
-                        worker.emit(Event::MicLevel(peak));
-                    }
-                }
                 // Relecture complète (batterie, présence…) différée pendant le mode réactif.
                 if worker.reactive.is_none() && last_refresh.elapsed() >= AUTO_REFRESH {
                     worker.refresh();
@@ -1680,9 +1544,6 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
             // Dernière écriture du compteur des piles avant de quitter.
             if worker.piles_dirty {
                 let _ = worker.piles.save();
-            }
-            if audio_ready {
-                audio::uninit();
             }
         })
         .expect("impossible de lancer le thread de fond");
