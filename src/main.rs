@@ -131,7 +131,8 @@ fn probe() {
         ),
         Err(e) => println!("  micro  : erreur ({e})"),
     }
-    println!("  sorties actives : {}", audio::list_outputs().join(" | "));
+    let outputs: Vec<String> = audio::list_outputs().into_iter().map(|d| d.name).collect();
+    println!("  sorties actives : {}", outputs.join(" | "));
     println!("  profils : {}", profiles::dir().display());
     println!("  macros  : {}", profiles::app_dir().join("macros.json").display());
     for def in devices::all() {
@@ -238,6 +239,12 @@ fn selftest() {
                     last_event = Instant::now();
                     println!("  enregistrement de macro : {}", if on { "en cours" } else { "arrêté" });
                 }
+                Ok(Event::SnapKey { .. }) => {
+                    last_event = Instant::now();
+                }
+                Ok(Event::MicLevel(_)) => {
+                    last_event = Instant::now();
+                }
                 Err(_) => {
                     if last_event.elapsed() > Duration::from_millis(1500) {
                         break;
@@ -307,7 +314,7 @@ fn selftest() {
         let mut frame: reactive::Frame = [[(0, 0, 0); reactive::COLS]; reactive::ROWS];
         frame[2][2] = (0x44, 0xD6, 0x2C);
         frame[2][3] = (0x2F, 0x7B, 0xFF);
-        match dev.set_custom_effect(kbd.led).and_then(|_| dev.set_custom_frame(&frame)) {
+        match dev.arm_custom_frame().and_then(|_| dev.set_custom_frame(&frame)) {
             Ok(()) => println!("  image envoyée : ok"),
             Err(e) => println!("  image envoyée : erreur {e}"),
         }

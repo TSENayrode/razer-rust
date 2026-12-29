@@ -25,8 +25,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
@@ -49,6 +49,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_TRAY_CMD: u32 = WM_APP + 2;
 const CMD_OPEN: usize = 1;
 const CMD_QUIT: usize = 2;
+/// Clic sur une bulle de notification (NIN_BALLOONUSERCLICK = WM_USER + 5).
+const WM_USER_NOTIFY_CLICK: u32 = 0x0400 + 5;
 /// Info-bulle de l'icône.
 const TIP: &str = "Razer-Rust · cliquez pour rouvrir";
 /// Nombre d'essais (× 120 ms) quand une autre instance semble en train de se fermer.
@@ -207,6 +209,25 @@ pub fn notify_background() {
     }
 }
 
+/// Affiche une notification Windows (bulle au-dessus de l'icône, avec le son discret du système)
+/// pour prévenir de quelque chose d'important, par exemple une batterie faible, même quand la
+/// fenêtre est repliée près de l'horloge. Un clic sur la bulle rouvre la fenêtre.
+pub fn notify(title: &str, body: &str) {
+    let hwnd = tray_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let mut nid = base_nid(hwnd);
+        nid.uFlags = NIF_INFO;
+        fill(&mut nid.szInfoTitle, title);
+        fill(&mut nid.szInfo, body);
+        // NIIF_WARNING : icône d'avertissement ; NIIF_RESPECT_QUIET_TIME : pas de son en mode « Ne pas déranger ».
+        nid.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 /// Retire l'icône et arrête le thread de la zone de notification (avant une fermeture réelle).
 pub fn shutdown() {
     let hwnd = tray_hwnd();
@@ -305,7 +326,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_TRAY => {
                 // Événements souris transmis par l'icône (lParam).
                 let ev = lparam as u32;
-                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                // NIN_BALLOONUSERCLICK (WM_USER + 5) : clic sur une notification (batterie faible…).
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK || ev == WM_USER_NOTIFY_CLICK {
                     request_show();
                 } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                     open_menu(hwnd);

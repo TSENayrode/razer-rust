@@ -8,6 +8,9 @@ use crate::hid::{enumerate_hid, HidHandle, HidInterface, RAZER_VID};
 pub const REPORT_SIZE: usize = 90;
 pub const HID_BUF_SIZE: usize = REPORT_SIZE + 1;
 pub const DEFAULT_TX_ID: u8 = 0x1F;
+/// Identifiant de transaction des images personnalisées du clavier (Huntsman Mini) : la
+/// documentation communautaire (OpenRazer, OpenRGB) utilise 0x3F pour ce modèle.
+pub const TX_EXTENDED_KBD: u8 = 0x3F;
 
 pub const NOSTORE: u8 = 0x00;
 pub const VARSTORE: u8 = 0x01;
@@ -251,8 +254,17 @@ impl RazerDevice {
         self.exchange_sized(class, cmd, args, data_size, true)
     }
 
+    /// Écriture avec un identifiant de transaction et une taille de données imposés.
+    pub fn send_payload_tx(&self, tx: u8, class: u8, cmd: u8, args: &[u8], data_size: u8) -> Result<Report, String> {
+        self.exchange_tx(tx, class, cmd, args, data_size, true)
+    }
+
     fn exchange_sized(&self, class: u8, cmd: u8, args: &[u8], data_size: u8, accept_busy: bool) -> Result<Report, String> {
-        let request = Report::sized(self.tx, class, cmd, args, data_size);
+        self.exchange_tx(self.tx, class, cmd, args, data_size, accept_busy)
+    }
+
+    fn exchange_tx(&self, tx: u8, class: u8, cmd: u8, args: &[u8], data_size: u8, accept_busy: bool) -> Result<Report, String> {
+        let request = Report::sized(tx, class, cmd, args, data_size);
         let mut last_err = String::from("aucune réponse");
         for _attempt in 0..3 {
             if let Err(e) = self.send_raw(&request) {
@@ -425,18 +437,34 @@ impl RazerDevice {
         Ok(r.arguments[2])
     }
 
+    /// Prépare le clavier à recevoir des images personnalisées : remet le mode normal avec la
+    /// transaction 0xFF (comme OpenRazer et uncoil pour ce clavier), puis active l'effet « image
+    /// personnalisée ». Sans cette remise en mode normal explicite, le Huntsman Mini accepte les
+    /// trames sans les afficher.
+    pub fn arm_custom_frame(&self) -> Result<(), String> {
+        self.send_payload_tx(0xFF, 0x00, 0x04, &[0x00, 0x00], 0x02)?;
+        self.set_custom_effect()
+    }
+
     /// Effet « image personnalisée » (custom, 0x08) : à n'envoyer qu'UNE fois, puis on pousse les
     /// lignes de l'image. Le renvoyer à chaque image fige certains claviers.
-    pub fn set_custom_effect(&self, led: u8) -> Result<(), String> {
-        self.send_payload(0x0F, 0x02, &[NOSTORE, led, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+    ///
+    /// Pour le Huntsman Mini, la documentation communautaire (OpenRGB, uncoil, OpenRazer) utilise
+    /// l'identifiant de transaction 0x3F et la LED 0x00 pour cet effet (0x05 sert aux effets
+    /// classiques « Fixe », « Respiration »…).
+    pub fn set_custom_effect(&self) -> Result<(), String> {
+        self.send_payload_tx(TX_EXTENDED_KBD, 0x0F, 0x02, &[NOSTORE, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0x0C)?;
         Ok(())
     }
 
-    /// Envoie une image complète : une commande par ligne (`0x0F/0x03`, 5 lignes × 15 LED).
+    /// Envoie une image complète : une commande par ligne (`0x0F/0x03`, 5 lignes × 15 LED), avec
+    /// l'identifiant de transaction 0x3F du Huntsman Mini et 50 octets de données par ligne.
     pub fn set_custom_frame(&self, frame: &crate::reactive::Frame) -> Result<(), String> {
         use crate::reactive::{COLS, ROWS};
         for row in 0..ROWS {
             let mut args = [0u8; 5 + 3 * COLS];
+            args[0] = 0;
+            args[1] = 0;
             args[2] = row as u8;
             args[3] = 0;
             args[4] = (COLS - 1) as u8;
@@ -446,7 +474,7 @@ impl RazerDevice {
                 args[6 + col * 3] = g;
                 args[7 + col * 3] = b;
             }
-            self.send_payload(0x0F, 0x03, &args)?;
+            self.send_payload_tx(TX_EXTENDED_KBD, 0x0F, 0x03, &args, 0x32)?;
         }
         Ok(())
     }

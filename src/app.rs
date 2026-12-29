@@ -345,12 +345,24 @@ pub struct App {
     audio_vol: [f32; 2],
     audio_mute: [bool; 2],
     audio_dragging: [bool; 2],
+    /// Balance gauche / droite de la sortie (-1 à +1 ; 0 = centré).
+    audio_balance: f32,
+    audio_bal_dragging: bool,
+    /// Vumètre du micro : niveau affiché (avec retombée progressive) et fenêtre d'affichage active.
+    mic_level: f32,
+    mic_watch: bool,
     // -- Clavier : aperçu en direct de l'image réactive --
     live_frame: Option<LedFrame>,
-    // -- Snap Tap logiciel (dernier appui prioritaire entre A et D), désactivé au démarrage --
+    // -- Snap Tap logiciel (dernier appui prioritaire entre deux touches choisies), désactivé au démarrage --
     snap_tap: bool,
+    /// Les deux touches choisies pour le Snap Tap (codes scan, côté gauche puis côté droit).
+    snap_scans: [u16; 2],
+    /// Côté (0 ou 1) dont la touche est en cours de choix : en attente de l'appui suivant.
+    snap_capture: Option<usize>,
     // -- Souris : repère du schéma mis en évidence (survol d'une carte ou d'un repère) --
     hover_hotspot: Option<u8>,
+    /// Hauteur commune (mémorisée) des cartes « Batterie » et « Sensibilité » côte à côte.
+    mouse_row_h: f32,
     // -- Photos réelles (chargées une seule fois au démarrage) --
     tex_mouse: Option<TextureHandle>,
     tex_kb: Option<TextureHandle>,
@@ -425,9 +437,16 @@ impl App {
             audio_vol: [0.5, 0.8],
             audio_mute: [false, false],
             audio_dragging: [false, false],
+            audio_balance: 0.0,
+            audio_bal_dragging: false,
+            mic_level: 0.0,
+            mic_watch: false,
             live_frame: None,
             snap_tap: false,
+            snap_scans: crate::reactive::SNAP_SCANS_DEFAULT,
+            snap_capture: None,
             hover_hotspot: None,
+            mouse_row_h: 0.0,
             tex_mouse: Some(cc.egui_ctx.load_texture("photo_souris", egui::ColorImage::from_rgba_unmultiplied([MOUSE_IMG_W, MOUSE_IMG_H], MOUSE_IMG_RGBA), TextureOptions::LINEAR)),
             tex_kb: Some(cc.egui_ctx.load_texture("photo_clavier", egui::ColorImage::from_rgba_unmultiplied([KB_IMG_W, KB_IMG_H], KB_IMG_RGBA), TextureOptions::LINEAR)),
             update: crate::update::UpdateState::Checking,
@@ -457,9 +476,10 @@ impl App {
             match event {
                 Event::Presence(list) => self.present = list,
                 Event::Snapshot(state) => {
-                    // Aperçu en direct : seulement quand un clavier joue le mode réactif.
-                    let keyboard_reactive = state.def.kind == DeviceKind::Keyboard && state.reactive;
-                    if !keyboard_reactive {
+                    // Aperçu en direct : seulement quand le clavier Huntsman joue le mode réactif.
+                    // Les instantanés des autres appareils (la souris, par exemple) ne doivent pas
+                    // effacer l'aperçu en cours.
+                    if state.def.kind == DeviceKind::Keyboard && state.pid == crate::devices::HUNTSMAN.pid && !state.reactive {
                         self.live_frame = None;
                     }
                     let edit = self.edits.entry(state.pid).or_insert_with(Edit::new);
@@ -500,13 +520,29 @@ impl App {
                                 self.audio_vol[i] = ep.volume.clamp(0.0, 1.0);
                                 self.audio_mute[i] = ep.mute;
                             }
+                            if i == 0 && !self.audio_bal_dragging {
+                                self.audio_balance = ep.balance.clamp(-1.0, 1.0);
+                            }
                         }
                     }
                     self.audio = Some(a);
                 }
+                Event::MicLevel(level) => {
+                    // Le vumètre monte instantanément ; sa retombée est arrondie à l'image suivante.
+                    self.mic_level = self.mic_level.max(level.clamp(0.0, 1.0));
+                }
                 Event::Macros(list) => self.macros = list,
                 Event::MacroRecording(on) => {
                     self.macro_recording = on;
+                }
+                Event::SnapKey { index, scan } => {
+                    // Choix d'une touche du Snap Tap terminé : on retient la touche (sauf annulation)
+                    // et on réapplique l'état, ce qui réarme le Snap Tap mis en pause pendant le choix.
+                    self.snap_capture = None;
+                    if let (Some(scan), true) = (scan, index < 2) {
+                        self.snap_scans[index] = scan;
+                    }
+                    self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans });
                 }
             }
         }
@@ -632,6 +668,33 @@ fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
             add(ui)
         })
         .inner
+}
+
+/// Carte sombre dont la hauteur extérieure est étirée jusqu'à `min_h` (pour aligner deux cartes
+/// côte à côte). Renvoie le résultat du contenu et sa hauteur naturelle (sans étirement), afin
+/// que l'appelant puisse calculer la hauteur commune.
+fn card_h<R>(ui: &mut Ui, min_h: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, f32) {
+    const PAD: f32 = 15.0;
+    const BORDER: f32 = 1.0;
+    let mut content_h = 0.0f32;
+    let out = Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(BORDER, CARD_BORDER))
+        .corner_radius(16.0)
+        .inner_margin(Margin::same(PAD as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let r = add(ui);
+            content_h = ui.min_rect().height();
+            // L'étirement est demandé après le contenu : la carte s'allonge, pas ses réglages.
+            let inner_min = min_h - 2.0 * (PAD + BORDER);
+            if inner_min > content_h {
+                ui.set_min_height(inner_min - content_h);
+            }
+            r
+        });
+    let fill = 2.0 * (PAD + BORDER);
+    (out.inner, content_h + fill)
 }
 
 
@@ -1319,6 +1382,54 @@ fn macro_hotkey_text(hotkey: u16) -> String {
         macros::hotkey_label(hotkey).to_string()
     }
 }
+/// Libellé lisible d'une balance : « Centré », « 40 % à gauche », « 25 % à droite ».
+fn balance_label(b: f32) -> String {
+    if b.abs() < 0.01 {
+        "Centré".to_string()
+    } else if b < 0.0 {
+        format!("{} % à gauche", (-b * 100.0).round() as u32)
+    } else {
+        format!("{} % à droite", (b * 100.0).round() as u32)
+    }
+}
+
+/// Nom court d'une sortie audio pour les boutons de choix :
+/// « Casque (Realtek(R) Audio) » → « Casque · Realtek », « Haut-parleurs (THX Spatial) » → « Haut-parleurs · THX Spatial ».
+fn short_output(name: &str) -> String {
+    match name.split_once(" (") {
+        Some((dev, rest)) => {
+            let vendor = rest.trim_end_matches(')');
+            let vendor = vendor.split(" Audio").next().unwrap_or(vendor).replace("(R)", "");
+            let vendor = vendor.trim();
+            if vendor.is_empty() { dev.to_string() } else { format!("{dev} · {vendor}") }
+        }
+        None => name.to_string(),
+    }
+}
+
+/// Niveau de batterie à signaler comme faible (≤ 20 %, hors charge) : sert aux pastilles d'alerte.
+fn battery_low(state: &DeviceState) -> Option<u8> {
+    let charging = matches!(state.charging, Some(Ok(true)));
+    match state.battery {
+        Some(Ok(level)) if !charging && level <= crate::worker::BATT_LOW => Some(level),
+        _ => None,
+    }
+}
+
+/// Bouton « puce » avec une infobulle au survol (par exemple le nom complet d'une sortie audio).
+fn chip_hover(ui: &mut Ui, label: &str, selected: bool, hover: &str) -> bool {
+    let text = RichText::new(label)
+        .size(13.0)
+        .color(if selected { BG } else { TEXT_SOFT })
+        .strong();
+    let btn = egui::Button::new(text)
+        .fill(if selected { ACCENT } else { CHIP_BG })
+        .stroke(if selected { Stroke::NONE } else { Stroke::new(1.0, CARD_BORDER) })
+        .corner_radius(15.0)
+        .min_size(Vec2::new(0.0, 30.0));
+    ui.add(btn).on_hover_text(hover.to_string()).clicked()
+}
+
 /// Bouton « puce » : plein vert quand sélectionné.
 fn chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let text = RichText::new(label)
@@ -1846,6 +1957,15 @@ impl App {
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(26)))
             .show(root, |ui| {
                 let pid = self.selected;
+                // Le niveau du micro n'est lu en continu que lorsque la vue « Casque & micro » est affichée.
+                let watch_mic = pid == HEADSET_ID;
+                if watch_mic != self.mic_watch {
+                    self.mic_watch = watch_mic;
+                    if !watch_mic {
+                        self.mic_level = 0.0;
+                    }
+                    self.send(Command::WatchMic { on: watch_mic });
+                }
                 if pid == HEADSET_ID {
                     self.headset_panel(ui);
                     return;
@@ -1887,6 +2007,10 @@ impl App {
                             pill(ui, "Connecté", ACCENT, ACCENT_DARK, ACCENT_BORDER);
                         } else {
                             pill(ui, "Non détecté", MUTED, CHIP_BG, CARD_BORDER);
+                        }
+                        // Alerte batterie faible : visible dès l'en-tête de l'appareil.
+                        if let Some(level) = battery_low(&state) {
+                            pill(ui, &format!("Batterie faible · {level} %"), DANGER, Color32::from_rgb(0x2A, 0x14, 0x14), Color32::from_rgb(0x7A, 0x2E, 0x2E));
                         }
                     });
                 });
@@ -1936,19 +2060,8 @@ impl App {
             self.other_view(ui, state, def);
             return;
         }
-        let avail = ui.available_width();
-        let battery_w = 262.0_f32.min(avail * 0.42).max(220.0);
-
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(battery_w);
-                self.battery_card(ui, state);
-            });
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                self.dpi_card(ui, state, def);
-            });
-        });
+        // Cartes « Batterie » et « Sensibilité » côte à côte, à la même hauteur.
+        self.battery_dpi_row(ui, state, def);
         ui.add_space(10.0);
         self.lighting_card(ui, state, def);
         ui.add_space(10.0);
@@ -1962,6 +2075,31 @@ impl App {
         self.side_buttons_card(ui, state);
         ui.add_space(10.0);
         self.profiles_card(ui, def);
+    }
+
+    /// Range les cartes « Batterie » et « Sensibilité » côte à côte. Elles partagent la même
+    /// hauteur : celle de la plus haute des deux, retenue d'une image à l'autre pour que leurs
+    /// bords hauts et bas coïncident (sauf pendant l'image qui suit un changement de contenu).
+    fn battery_dpi_row(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        let avail = ui.available_width();
+        let battery_w = 262.0_f32.min(avail * 0.42).max(220.0);
+        let stored = self.mouse_row_h;
+        let mut natural = 0.0f32;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(battery_w);
+                natural = natural.max(self.battery_card(ui, state, stored));
+            });
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                natural = natural.max(self.dpi_card(ui, state, def, stored));
+            });
+        });
+        if (natural - stored).abs() > 0.5 {
+            // Une image de plus pour que les deux cartes prennent la hauteur commune.
+            self.mouse_row_h = natural;
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Carte « VOTRE SOURIS » : photo réelle de la Basilisk V3 X HyperSpeed + repères numérotés.
@@ -2198,8 +2336,9 @@ impl App {
         });
     }
 
-    fn battery_card(&mut self, ui: &mut Ui, state: &DeviceState) {
-        card(ui, |ui| {
+    /// Carte « BATTERIE ». Renvoie la hauteur naturelle de son contenu pour l'aligner sur la carte voisine.
+    fn battery_card(&mut self, ui: &mut Ui, state: &DeviceState, min_h: f32) -> f32 {
+        card_h(ui, min_h, |ui| {
             section_label(ui, "BATTERIE");
             ui.add_space(6.0);
             let battery = state.battery.clone();
@@ -2262,15 +2401,39 @@ impl App {
                 _ => {}
             }
             ui.add_space(6.0);
+            if let Some(level) = battery_low(state) {
+                // Alerte batterie faible : même message que le toast et la notification Windows,
+                // pour que l'information reste visible dans la carte tant que le niveau est bas.
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(format!("Batterie faible · {level} %")).size(13.0).strong().color(DANGER));
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("La souris clignote en rouge. Rechargez ou remplacez les piles : l'alerte s'arrête au-dessus de 25 % ou dès que la souris est en charge.")
+                            .size(11.5)
+                            .color(TEXT_SOFT),
+                    );
+                });
+                ui.add_space(6.0);
+            }
             ui.vertical_centered(|ui| {
                 if matches!(battery, Some(Err(_))) && action_button(ui, "Réessayer", false) {
                     self.send(Command::Refresh);
                 }
             });
-        });
+            ui.add_space(4.0);
+            // Information honnête : le pourcentage vient du firmware de la souris (calibré pour des
+            // piles alcalines) ; avec des piles rechargeables il reste approximatif malgré le lissage.
+            ui.label(
+                RichText::new("Niveau estimé par la souris (approximatif avec des piles rechargeables : il peut faire des bonds, les variations isolées sont ignorées).")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        })
+        .1
     }
 
-    fn dpi_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+    /// Carte « SENSIBILITÉ (DPI) », taux de sondage et étages DPI. Renvoie la hauteur naturelle du contenu.
+    fn dpi_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef, min_h: f32) -> f32 {
         let pid = def.pid;
         let max = def.dpi_max.max(100);
         let dpi = state.dpi.clone();
@@ -2278,7 +2441,7 @@ impl App {
         let mut edit = self.edit(pid).clone();
         let mut apply_stages = false;
 
-        card(ui, |ui| {
+        let natural = card_h(ui, min_h, |ui| {
             section_label(ui, "SENSIBILITÉ (DPI)");
             ui.add_space(4.0);
 
@@ -2458,13 +2621,15 @@ impl App {
                     });
                 }
             }
-        });
+        })
+        .1;
         if apply_stages {
             let stages = edit.stages.clone();
             self.send(Command::SetDpiStages { pid, active: edit.active_stage, stages });
             edit.stages_dirty = false;
         }
         self.edits.insert(pid, edit);
+        natural
     }
 
     /// Libellé d'un bouton de la souris dans les cartes d'actions.
@@ -2702,7 +2867,7 @@ impl App {
     }
 
     // -- Casque & micro (audio Windows) --
-    /// Panneau principal de la vue « Casque & micro » : volume et sourdine du casque et du micro par défaut de Windows.
+    /// Panneau principal de la vue « Casque & micro » : sortie utilisée, volume, sourdine, balance et niveau du micro.
     fn headset_panel(&mut self, ui: &mut Ui) {
         let audio_ok = matches!(&self.audio, Some(a)
             if matches!(&a.output, Some(Ok(_))) || matches!(&a.input, Some(Ok(_))));
@@ -2737,7 +2902,8 @@ impl App {
         });
     }
 
-    /// Vue « Casque & micro » : volume / sourdine de la sortie et du micro par défaut de Windows.
+    /// Vue « Casque & micro » : sortie audio utilisée, volume / sourdine / balance du casque,
+    /// volume / sourdine et niveau en direct du micro.
     fn headset_view(&mut self, ui: &mut Ui) {
         let audio = self.audio.clone();
         if audio.is_none() {
@@ -2750,12 +2916,44 @@ impl App {
         }
         let audio = audio.unwrap();
 
+        // Choix de la sortie par défaut : utile seulement s'il y a plusieurs sorties actives
+        // (casque, haut-parleurs, sortie virtuelle THX…).
+        let out_id = audio
+            .output
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|e| e.id.clone())
+            .unwrap_or_default();
+        if audio.outputs.len() > 1 {
+            card(ui, |ui| {
+                section_label(ui, "SORTIE AUDIO UTILISÉE");
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Choisissez ce que vous voulez entendre (casque, haut-parleurs, sortie virtuelle). C'est le même réglage que la sortie par défaut de Windows, fait d'un clic ici.")
+                        .size(12.5)
+                        .color(TEXT_SOFT),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for dev in &audio.outputs {
+                        let selected = dev.id == out_id;
+                        if chip_hover(ui, &short_output(&dev.name), selected, &dev.name) && !selected {
+                            self.send(Command::SetOutput { id: dev.id.clone() });
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+
         card(ui, |ui| {
             section_label(ui, "CASQUE · SORTIE AUDIO");
             ui.add_space(6.0);
             match &audio.output {
                 Some(Ok(ep)) => {
                     let name = ep.name.clone();
+                    let stereo = ep.stereo;
                     ui.label(RichText::new(name).size(13.0).color(TEXT_SOFT));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -2773,6 +2971,24 @@ impl App {
                             self.send(Command::SetVolume { input: false, volume: self.audio_vol[0] });
                         }
                     });
+                    if stereo {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Balance").size(12.5).color(TEXT_SOFT));
+                            let r = ui.add(
+                                egui::Slider::new(&mut self.audio_balance, -1.0..=1.0)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            );
+                            self.audio_bal_dragging = r.dragged();
+                            let b = self.audio_balance;
+                            ui.label(RichText::new(balance_label(b)).size(12.5).color(if b.abs() < 0.01 { MUTED } else { TEXT }));
+                            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                                self.audio_bal_dragging = false;
+                                self.send(Command::SetBalance { balance: b });
+                            }
+                        });
+                    }
                     ui.add_space(6.0);
                     let muted = self.audio_mute[0];
                     if chip(ui, if muted { "Son coupé · rétablir" } else { "Couper le son du casque" }, muted) {
@@ -2788,6 +3004,10 @@ impl App {
             }
         });
         ui.add_space(10.0);
+
+        // Retombée douce du vumètre entre deux mesures (le worker en envoie environ 14 par seconde).
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        self.mic_level = (self.mic_level - dt * 1.6).max(0.0);
 
         card(ui, |ui| {
             section_label(ui, "MICRO · ENTRÉE AUDIO");
@@ -2812,6 +3032,37 @@ impl App {
                             self.send(Command::SetVolume { input: true, volume: self.audio_vol[1] });
                         }
                     });
+                    ui.add_space(8.0);
+                    // Vumètre : barre qui suit le niveau du micro pour vérifier qu'il capte bien la voix.
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Niveau").size(12.5).color(TEXT_SOFT));
+                        let w = (ui.available_width() - 150.0).clamp(80.0, 300.0);
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 10.0), Sense::hover());
+                        let frac = self.mic_level.sqrt().clamp(0.0, 1.0);
+                        let p = ui.painter();
+                        p.rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(0x0E, 0x12, 0x16));
+                        if frac > 0.015 {
+                            let mut fill = rect;
+                            fill.set_width((rect.width() * frac).max(10.0));
+                            let color = if frac > 0.88 {
+                                DANGER
+                            } else if frac > 0.68 {
+                                WARN
+                            } else {
+                                ACCENT
+                            };
+                            p.rect_filled(fill, CornerRadius::same(5), color);
+                        }
+                        let muted = self.audio_mute[1];
+                        let state = if muted {
+                            "Micro coupé"
+                        } else if self.mic_level > 0.02 {
+                            "Son détecté"
+                        } else {
+                            "Parlez pour tester"
+                        };
+                        ui.label(RichText::new(state).size(11.5).color(if self.mic_level > 0.02 && !muted { ACCENT } else { MUTED }));
+                    });
                     ui.add_space(6.0);
                     let muted = self.audio_mute[1];
                     if chip(ui, if muted { "Micro coupé · réactiver" } else { "Couper le micro" }, muted) {
@@ -2829,10 +3080,10 @@ impl App {
         ui.add_space(10.0);
 
         card(ui, |ui| {
-            section_label(ui, "BASSES, ÉGALISEUR ET RÉGLAGES AVANCÉS");
+            section_label(ui, "BASSES, ÉGALISEUR ET EFFETS");
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Le volume et la sourdine ci-dessus pilotent le casque et le micro par défaut de Windows, quel que soit le modèle. Les basses, l'égaliseur et le mode « jeu / film / musique » dépendent du pilote du casque : ils se règlent dans Realtek Audio Console (ou l'application du fabricant) ou dans les réglages Windows.")
+                RichText::new("Le choix de la sortie, le volume, la sourdine, la balance et le niveau du micro ci-dessus agissent directement sur le son de Windows, quel que soit le casque. En revanche, les basses, l'égaliseur, le mode « jeu / film / musique » et les effets surround sont calculés par le pilote du casque (Realtek Audio Console, THX Spatial ou l'application Razer) : une application légère et sans droits administrateur ne peut pas les piloter. Ils restent à régler dans ce logiciel-là.")
                     .size(12.5)
                     .color(TEXT_SOFT),
             );
@@ -2842,7 +3093,6 @@ impl App {
             }
         });
     }
-
     // -- Éclairage (commun souris / clavier) --
     fn lighting_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
         let pid = def.pid;
@@ -3047,11 +3297,27 @@ impl App {
     }
 
     /// Carte « SNAP TAP » : émulation logicielle, le firmware du Huntsman Mini ne le gère pas.
-    /// Le clavier envoie toujours les mêmes codes de touches : A / D désignent ici les positions
-    /// physiques (comme Q / D sur un clavier AZERTY), quel que soit le langage du clavier.
+    /// Dernier appui prioritaire, avec réactivation automatique de l'autre touche si elle est
+    /// toujours tenue au moment où la touche prioritaire est relâchée.
+    /// L'utilisateur choisit les deux touches ; elles sont repérées par leur position physique
+    /// (code scan), donc affichées avec le nom imprimé sur les touches de SA disposition
+    /// (par exemple Q / D sur un clavier AZERTY pour les positions physiques A / D).
     fn snap_tap_card(&mut self, ui: &mut Ui) {
         let on = self.snap_tap;
+        let scans = self.snap_scans;
+        let capturing = self.snap_capture;
         let mut toggle = false;
+        // Some(Some(i)) = lancer le choix du côté i ; Some(None) = annuler le choix en cours.
+        let mut capture: Option<Option<usize>> = None;
+        let mut reset = false;
+        let info = layout::current();
+        let key_name = |scan: u16| -> String {
+            crate::reactive::cell_of(scan as u32, false)
+                .and_then(|(r, c)| info.labels.get(r).and_then(|row| row.get(c)))
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("Touche {scan:02X}"))
+        };
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section_label(ui, "SNAP TAP");
@@ -3068,10 +3334,61 @@ impl App {
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Le Snap Tap rend la dernière des deux touches opposées (positions physiques A / D du clavier, quel que soit le langage) immédiatement prioritaire : quand les deux sont tenues, relâcher la première ne coupe plus le déplacement.")
+                RichText::new("Le Snap Tap rend la dernière des deux touches choisies immédiatement prioritaire : quand les deux sont tenues, relâcher la première ne coupe plus le déplacement. Si tu gardes le doigt sur la première et que tu relâches la seconde, la première reprend aussitôt la main toute seule (par exemple Q tenu, D appuyé puis relâché : Q se réenclenche).")
                     .size(12.5)
                     .color(TEXT_SOFT),
             );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Touches :").size(12.5).color(TEXT_SOFT));
+                for i in 0..2 {
+                    let waiting = capturing == Some(i);
+                    let label = if waiting { "Appuie sur une touche…".to_string() } else { key_name(scans[i]) };
+                    let text = RichText::new(label)
+                        .size(13.5)
+                        .color(if waiting { ACCENT } else { TEXT })
+                        .strong();
+                    let btn = egui::Button::new(text)
+                        .fill(if waiting { ACCENT_DARK } else { CHIP_BG })
+                        .stroke(Stroke::new(1.0, if waiting { ACCENT_BORDER } else { CARD_BORDER }))
+                        .corner_radius(10.0)
+                        .min_size(Vec2::new(58.0, 34.0));
+                    if ui.add(btn).clicked() {
+                        capture = Some(if waiting { None } else { Some(i) });
+                    }
+                    if i == 0 {
+                        ui.label(RichText::new("↔").size(14.0).color(MUTED));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            if let Some(i) = capturing {
+                ui.label(
+                    RichText::new(format!(
+                        "Appuie maintenant sur la touche à utiliser pour le côté {} (Échap pour annuler).",
+                        if i == 0 { "gauche" } else { "droit" }
+                    ))
+                    .size(11.5)
+                    .color(ACCENT),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Clique sur une touche pour la remplacer : la prochaine touche enfoncée est retenue (lettres, chiffres, Espace, Maj, Ctrl… ; les flèches et le pavé numérique ne sont pas gérés).")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            }
+            if scans != crate::reactive::SNAP_SCANS_DEFAULT && capturing.is_none() {
+                ui.add_space(4.0);
+                let btn = egui::Button::new(RichText::new("Remettre les touches par défaut (A / D physiques)").size(12.0).color(TEXT_SOFT))
+                    .fill(CHIP_BG)
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(8.0)
+                    .min_size(Vec2::new(0.0, 28.0));
+                if ui.add(btn).clicked() {
+                    reset = true;
+                }
+            }
             ui.add_space(4.0);
             ui.label(
                 RichText::new(if on {
@@ -3083,9 +3400,17 @@ impl App {
                 .color(MUTED),
             );
         });
+        if let Some(target) = capture {
+            self.snap_capture = target;
+            self.send(Command::SnapTapCapture { index: target });
+        }
+        if reset {
+            self.snap_scans = crate::reactive::SNAP_SCANS_DEFAULT;
+            self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans });
+        }
         if toggle {
             self.snap_tap = !on;
-            self.send(Command::SetSnapTap { on: self.snap_tap });
+            self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans });
         }
     }
 
@@ -3310,24 +3635,13 @@ impl App {
         let has_battery = def.battery;
         let has_dpi = def.dpi;
         if has_battery && has_dpi {
-            let avail = ui.available_width();
-            let battery_w = 262.0_f32.min(avail * 0.42).max(220.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(battery_w);
-                    self.battery_card(ui, state);
-                });
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    self.dpi_card(ui, state, def);
-                });
-            });
+            self.battery_dpi_row(ui, state, def);
             ui.add_space(10.0);
         } else if has_battery {
-            self.battery_card(ui, state);
+            self.battery_card(ui, state, 0.0);
             ui.add_space(10.0);
         } else if has_dpi {
-            self.dpi_card(ui, state, def);
+            self.dpi_card(ui, state, def, 0.0);
             ui.add_space(10.0);
         }
         if def.lighting {

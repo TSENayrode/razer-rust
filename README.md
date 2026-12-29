@@ -10,11 +10,11 @@
 
 | Appareil | Réglages |
 |---|---|
-| **Razer Basilisk V3 X HyperSpeed** (souris sans fil, PID `00B9`) | Batterie et état de charge, sensibilité DPI et **étages DPI** (dans l'onglet Sensibilité), taux de sondage, éclairage RGB (Fixe, Respiration, Spectre, Vague, Réactif, Éteint), boutons (couche normale et couche HyperShift), gâchette multifonction du pouce, luminosité |
+| **Razer Basilisk V3 X HyperSpeed** (souris sans fil, PID `00B9`) | Batterie et état de charge, **alerte batterie faible** (éclairage rouge clignotant, notification Windows et message dans l'application), sensibilité DPI et **étages DPI** (dans l'onglet Sensibilité), taux de sondage, éclairage RGB (Fixe, Respiration, Spectre, Vague, Réactif, Éteint), boutons (couche normale et couche HyperShift), gâchette multifonction du pouce, luminosité |
 | **Razer Huntsman Mini** (clavier 60 %, PID `0257`) | Éclairage RGB (6 effets), couleur, vitesse, luminosité, **Réactif logiciel** avec aperçu en direct, **Snap Tap logiciel**, profils |
-| **Snap Tap** | Dernier appui prioritaire entre les deux touches opposées (positions physiques **A / D** du clavier, quelle que soit la langue du clavier) |
+| **Snap Tap** | Dernier appui prioritaire entre **deux touches au choix** (par défaut les positions physiques **A / D** du clavier, affichées Q / D en AZERTY) ; si l'autre touche est toujours tenue quand on relâche la touche prioritaire, elle **reprend la main automatiquement** |
 | **Macros** | Enregistrement d'une suite de touches avec ses délais, lecture fidèle depuis l'application ou par un **raccourci global F6–F12** |
-| **Casque & micro** | Volume et sourdine des périphériques audio par défaut de Windows (voir la limite honnête plus bas) |
+| **Casque & micro** | Choix de la sortie audio utilisée, volume, sourdine et **balance gauche / droite** du casque, volume, sourdine et **niveau en direct** du micro (voir la limite honnête plus bas) |
 | **Produits Razer détectés** | Tout autre produit Razer branché est reconnu automatiquement et listé avec un **schéma vectoriel générique** |
 | **Profils** | Enregistrement des réglages complets de chaque appareil, application en un clic, ré-application automatique du dernier profil au démarrage |
 | **Arrière-plan** | La croix de la fenêtre replie Razer-Rust près de l'horloge : réactif, Snap Tap et macros restent actifs ; clic sur l'icône pour rouvrir, clic droit pour quitter |
@@ -29,6 +29,17 @@
 
 ![Aperçu — clavier, réactif et Snap Tap](artifacts/ui-keyboard.png)
 
+### Batterie et piles rechargeables (souris)
+
+La Basilisk V3 X HyperSpeed indique son niveau de batterie en pourcentage, mais ce calcul est fait par son firmware pour des **piles alcalines** (1,5 V). Avec des **piles rechargeables** (NiMH, 1,2 V), la tension remonte dès que la souris se repose : le pourcentage affiché peut alors bondir dans les deux sens (par exemple 40 % → 85 % → 35 %). Razer-Rust ne peut pas lire la tension brute ni corriger le calcul du firmware, mais il filtre ces aberrations :
+
+- une **petite baisse** (3 points ou moins) est affichée tout de suite : la jauge descend normalement ;
+- une **hausse** ou une **grosse baisse isolée** n'est affichée que si la lecture suivante la confirme (à 1 point près) ; sinon la valeur précédente est conservée ;
+- en charge, la valeur est reprise telle quelle (elle monte vraiment) ;
+- si une lecture échoue (souris sans fil endormie), la **dernière valeur connue** reste affichée au lieu de « Lecture impossible ». La batterie est lue en dernier, une fois la souris réveillée par les autres commandes, et une lecture ratée est retentée une fois.
+
+**Alerte batterie faible** : dès que le niveau affiché passe à **20 % ou moins** (hors charge), Razer-Rust prévient de trois façons : une **notification Windows** près de l'horloge (un clic dessus rouvre la fenêtre), un **message dans l'application** (pastille rouge dans l'en-tête et encart dans la carte Batterie) et un **éclairage d'alerte** : la souris clignote en rouge (respiration rouge lente). L'effet d'éclairage choisi par l'utilisateur est remis dès que la batterie remonte à **25 % ou plus**, ou dès que la souris est en charge. Si vous choisissez vous-même un autre éclairage pendant l'alerte, votre choix est respecté et l'alerte ne revient qu'après être repassée par le seuil de retour à la normale.
+
 ### Réactif logiciel (clavier)
 
 Chaque appui allume la touche pressée d'une couleur vive ; **marteler une touche fait monter la luminosité jusqu'à 100 %** et **diffuse sa couleur sur les touches voisines comme une heatmap** (propagation croissante jusqu'à deux touches de distance), puis tout s'éteint en douceur. La frappe n'est jamais bloquée ni modifiée : le clavier est simplement éclairé par l'application, et le rendu est envoyé au clavier **uniquement quand l'image change** (aucune écriture au repos).
@@ -41,7 +52,10 @@ Chaque appui allume la touche pressée d'une couleur vive ; **marteler une touch
 
 ### Snap Tap logiciel
 
-Le Snap Tap rend la **dernière des deux touches opposées** (positions physiques A / D, quel que soit le langage du clavier) immédiatement prioritaire : quand les deux sont tenues, relâcher la première ne coupe plus le déplacement. Le firmware du Huntsman Mini ne gère pas le Snap Tap : Razer-Rust l'**émule par logiciel** dans le même crochet clavier. Seules ces deux touches sont concernées et la frappe normale n'est pas modifiée ; le Snap Tap est désactivé à chaque démarrage.
+Le Snap Tap rend la **dernière enfoncée de deux touches** immédiatement prioritaire : quand les deux sont tenues, relâcher la première ne coupe plus le déplacement. Et si vous **gardez le doigt sur la première** puis relâchez la seconde, la première **reprend aussitôt la main toute seule** : par exemple Q tenu, D appuyé puis relâché sans avoir lâché Q → Q se réenclenche immédiatement, sans avoir à le relâcher ni à le ré-appuyer.
+
+- **Touches au choix** : par défaut les positions physiques A / D (affichées avec les lettres de votre clavier : Q / D en AZERTY, A / D en QWERTY). Cliquez sur l'une des deux touches puis appuyez sur celle que vous voulez (lettres, chiffres, Espace, Maj, Ctrl… ; Échap annule) ; un bouton remet les touches par défaut. Le choix vaut pour la session en cours.
+- Le firmware du Huntsman Mini ne gère pas le Snap Tap : Razer-Rust l'**émule par logiciel** dans le même crochet clavier. Seules ces deux touches sont concernées et la frappe normale n'est pas modifiée ; le Snap Tap est désactivé à chaque démarrage.
 
 ### Macros
 
@@ -55,9 +69,13 @@ Le Snap Tap rend la **dernière des deux touches opposées** (positions physique
 
 ### Casque & micro
 
-L'onglet **Casque & micro** pilote le volume et la sourdine du casque et du micro **par défaut de Windows**, quel que soit le modèle.
+L'onglet **Casque & micro** pilote directement le son de Windows, quel que soit le modèle de casque :
 
-**Limite honnête** : Windows n'offre pas d'API générique pour régler les basses ou l'égaliseur d'un casque — cela dépend du pilote et de l'application du fabricant. Razer-Rust ne propose donc **pas de faux égaliseur** : la carte l'explique et un bouton **« Ouvrir les réglages audio de Windows »** ouvre `control.exe mmsys.cpl`. Pour les basses et l'égaliseur, utilisez Realtek Audio Console (ou l'application de votre casque).
+- **Sortie audio utilisée** : quand plusieurs sorties sont actives (casque, haut-parleurs, sortie virtuelle THX…), des boutons permettent de choisir celle qu'on veut entendre d'un clic. C'est le même réglage que la sortie par défaut de Windows.
+- **Casque** : volume, sourdine et **balance gauche / droite** (curseur « Balance », de 100 % à gauche à 100 % à droite, « Centré » au milieu).
+- **Micro** : volume, sourdine et **vumètre** (barre de niveau qui suit la voix en direct pour vérifier que le micro capte bien ; il passe au vert, à l'orange puis au rouge quand le son sature).
+
+**Limite honnête** : Windows n'offre pas d'API générique pour régler les basses, l'égaliseur, le mode « jeu / film / musique » ou les effets surround d'un casque — cela dépend du pilote et de l'application du fabricant (Realtek Audio Console, THX Spatial, application Razer…). Razer-Rust ne propose donc **pas de faux égaliseur** : la carte l'explique et un bouton **« Ouvrir les réglages audio de Windows »** ouvre `control.exe mmsys.cpl`.
 
 ### Produits Razer détectés
 
@@ -165,29 +183,30 @@ Le workflow peut aussi être lancé à la main (onglet Actions → Release → R
 
 ```powershell
 cargo build --release     # exécutable dans target\release\razer-rust.exe
-cargo test --release      # tests (moteur réactif, heatmap, Snap Tap, dispositions, macros, versions, icône de notification)
+cargo test --release      # tests (moteur réactif, heatmap, Snap Tap, lissage de la batterie, dispositions, macros, versions, icône de notification)
 ```
 
 - **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, audio Core Audio, WinHTTP, crochet clavier), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,7 Mo.
 - `src/razer.rs` : protocole HID Razer (feature reports 91 octets, CRC XOR, 3 tentatives).
 - `src/devices.rs` : registre des appareils (Basilisk et Huntsman gérés en détail) et découverte automatique des autres produits Razer.
-- `src/worker.rs` : thread unique qui pilote les appareils, l'audio, le réactif, le Snap Tap, les macros et les profils ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
+- `src/worker.rs` : thread unique qui pilote les appareils (dont le lissage de la batterie et l'alerte batterie faible), l'audio, le réactif, le Snap Tap, les macros et les profils ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
 - `src/reactive.rs` : crochet clavier bas niveau (`WH_KEYBOARD_LL`) : moteur du réactif (matrice 5 × 15, codes scan physiques, heatmap, couleur aléatoire ou fixe), Snap Tap logiciel et lecture des raccourcis de macros. Le rendu n'est envoyé que lorsque l'image change.
 - `src/macros.rs` : stockage, enregistrement, lecture fidèle (codes scan, délais) et raccourcis F6–F12.
 - `src/layout.rs` : disposition réelle du clavier Windows (langue + touches), pour afficher les bonnes lettres sur le schéma.
-- `src/app.rs` : interface egui, photos réelles, schémas vectoriels génériques, cartes de réglages, macros, casque.
+- `src/app.rs` : interface egui, photos réelles, schémas vectoriels génériques, cartes de réglages, macros, casque et micro.
 - `src/update.rs` : vérification des Releases GitHub et téléchargement (WinHTTP).
-- `src/tray.rs` : icône près de l'horloge (clic gauche = rouvrir, clic droit = Ouvrir / Quitter, bulle d'information, recréation si l'explorateur redémarre) et instance unique (relance de l'exécutable = réafficher la fenêtre).
+- `src/tray.rs` : icône près de l'horloge (clic gauche = rouvrir, clic droit = Ouvrir / Quitter, bulle d'information, notifications Windows comme l'alerte batterie faible, recréation si l'explorateur redémarre) et instance unique (relance de l'exécutable = réafficher la fenêtre).
 - `src/profiles.rs` : profils JSON dans `%APPDATA%\RazerRust\profiles`, reprise unique de l'ancien dossier.
-- `src/audio.rs`, `src/hid.rs` : audio Core Audio (volume et sourdine des périphériques par défaut), énumération HID et noms de produits.
+- `src/audio.rs`, `src/hid.rs` : audio Core Audio (volume, sourdine, balance, choix de la sortie par défaut et niveau du micro), énumération HID et noms de produits.
 - `build.rs`, `tools/make-icon.mjs`, `assets/icon.png`, `assets/icon.ico` : icône (génération, incorporation dans l'exécutable, fenêtre, installateur).
 - `installer/razer-rust.iss`, `.github/workflows/release.yml` : installateur Inno Setup et publication automatique.
 
 ## Crédits et limites
 
 - **Images produit © Razer**, utilisées uniquement pour illustrer vos appareils dans l'interface (Basilisk V3 X HyperSpeed, Huntsman Mini). Elles sont intégrées à l'exécutable. Les repères numérotés, les lettres de votre disposition et l'aperçu en direct sont ajoutés par Razer-Rust. Les visuels officiels du Huntsman Mini étant publiés en QWERTY, les lettres sont redessinées par-dessus la photo selon la disposition de votre PC.
-- **Casque et égaliseur** : le volume et la sourdine sont pilotés via Core Audio ; les basses et l'égaliseur ne sont pas pilotables par une API Windows générique (voir « Casque & micro »).
-- **Snap Tap** : le firmware du Huntsman Mini ne le gère pas ; Razer-Rust l'émule par logiciel (positions physiques A / D uniquement) et doit donc rester ouvert.
+- **Casque et égaliseur** : le choix de la sortie, le volume, la sourdine, la balance et le niveau du micro sont pilotés via Core Audio ; les basses, l'égaliseur et les effets surround ne sont pas pilotables par une API Windows générique (voir « Casque & micro »).
+- **Batterie de la souris** : le pourcentage est calculé par le firmware de la souris pour des piles alcalines ; avec des piles rechargeables il reste approximatif. Razer-Rust filtre les bonds isolés (voir « Batterie et piles rechargeables ») mais ne peut pas lire la tension réelle.
+- **Snap Tap** : le firmware du Huntsman Mini ne le gère pas ; Razer-Rust l'émule par logiciel sur les deux touches choisies (par défaut les positions physiques A / D) et doit donc rester ouvert.
 - **Produits Razer non détaillés** : détection automatique, schéma générique et fonctions reconnues uniquement (pas de photo ni de plan des boutons).
 - **Souris sans fil** : elle s'endort vite ; `--probe` peut alors répondre « délai dépassé » au premier essai.
 - **Réactif et macros** : les touches simulées par un programme (macro, outil d'automatisation) ne sont ni enregistrées ni comptées par le réactif ; seules les vraies frappes comptent.

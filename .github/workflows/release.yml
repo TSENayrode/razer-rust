@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version à publier (ex. 0.4.2)"
+        description: "Version à publier (ex. 0.5.1)"
         required: true
-        default: "0.4.1"
+        default: "0.5.0"
 
 permissions:
   contents: write
@@ -107,6 +107,14 @@ jobs:
             ## Razer-Rust v${{ steps.ver.outputs.version }}
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
+
+            ### Nouveautés de la v0.5.0
+            - **Snap Tap paramétrable, avec réactivation automatique** : choisissez les deux touches à surveiller (par défaut les positions physiques A / D, affichées Q / D en AZERTY ; Échap annule le choix, un bouton remet les touches par défaut). Entre ces deux touches, la dernière enfoncée est prioritaire ; et si vous gardez le doigt sur la première puis relâchez la seconde, elle **reprend aussitôt la main toute seule** (Q tenu, D appuyé puis relâché → Q se réenclenche immédiatement).
+            - **Batterie plus fiable avec des piles rechargeables** : le pourcentage calculé par la souris pour des piles alcalines fait des bonds avec des piles NiMH ; Razer-Rust filtre les hausses et grosses baisses isolées (confirmées seulement si la lecture suivante les confirme), garde la dernière valeur connue quand la souris sans fil dort, et relit la batterie après avoir réveillé la souris.
+            - **Alerte batterie faible** : à 20 % ou moins (hors charge), notification Windows près de l'horloge (un clic rouvre la fenêtre), pastille rouge dans l'en-tête et encart dans la carte Batterie, et la souris clignote en rouge. L'éclairage choisi par l'utilisateur est remis dès que la batterie remonte à 25 % ou que la souris est en charge ; un choix manuel pendant l'alerte est respecté.
+            - **Casque & micro** : choix de la sortie audio utilisée (casque, haut-parleurs, sortie virtuelle THX…), balance gauche / droite du casque, et vumètre du micro en direct. Toujours pas de faux égaliseur : les basses, l'égaliseur et le surround restent dans le logiciel du fabricant (limite expliquée dans l'application).
+            - **Réactif logiciel (clavier)** : l'aperçu et la heatmap s'affichent enfin sur le clavier (retour explicite en mode normal avant l'envoi de l'image personnalisée) et l'image envoyée au clavier s'affiche en direct dans le schéma.
+            - **Mise en page** : les cartes Batterie et Sensibilité de la souris sont alignées à la même hauteur.
 
             ### Nouveautés de la v0.4.1
             - **Mise à jour automatique, en remplacement de l'ancienne version** : « Installer maintenant » lance l'installateur en mode silencieux ; l'ancienne version est remplacée sur place dans le même dossier (après l'autorisation administrateur de Windows), l'installateur téléchargé est effacé et la nouvelle version est relancée automatiquement. En cas de refus de l'autorisation, Razer-Rust reste ouvert et l'explique.

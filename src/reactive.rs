@@ -122,9 +122,10 @@ pub fn cell_of(scan: u32, extended: bool) -> Option<(usize, usize)> {
 
 // ---- Snap Tap logiciel : machine à états (dernier appui prioritaire) ----
 
-/// Touches opposées gérées par le Snap Tap : positions physiques de A (0x1E) et D (0x20), qui
-/// correspondent aussi aux touches ZQSD d'un clavier AZERTY (gaucherche / droite).
-pub const SNAP_SCANS: [u16; 2] = [0x1E, 0x20];
+/// Paire de touches proposée par défaut au Snap Tap : positions physiques de A (0x1E) et D
+/// (0x20), c'est-à-dire les touches Q / D d'un clavier AZERTY (gauche / droite en ZQSD) ou A / D
+/// d'un clavier QWERTY. L'utilisateur peut choisir n'importe quelle autre paire de touches.
+pub const SNAP_SCANS_DEFAULT: [u16; 2] = [0x1E, 0x20];
 
 /// Ce que le crochet doit faire d'un appui après l'avoir confié à la machine Snap Tap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,9 +136,16 @@ pub enum SnapAction {
     Swallow,
     /// Transmettre l'appui et relâcher d'abord l'autre touche (indice 0 ou 1).
     ReleaseOther(usize),
+    /// L'autre touche (indice 0 ou 1) est toujours tenue physiquement mais avait été relâchée
+    /// par le logiciel : la réenclencher (renvoyer son appui) après avoir laissé passer ce relâchement.
+    PressOther(usize),
 }
 
 /// État du Snap Tap : présence physique des deux touches et touches déjà relâchées par le logiciel.
+///
+/// Règle : entre les deux touches, la dernière enfoncée est la seule active. Si l'autre touche
+/// est toujours tenue au moment où la touche active est relâchée, elle reprend immédiatement
+/// la main (réenclenchement), sans qu'il faille la relâcher puis la ré-appuyer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SnapState {
     pub phys: [bool; 2],
@@ -168,6 +176,10 @@ impl SnapState {
                 self.suppressed[idx] = false;
                 // La touche a déjà été relâchée par le logiciel : ce relâchement est sans objet.
                 SnapAction::Swallow
+            } else if self.phys[other] && self.suppressed[other] {
+                // L'autre touche est toujours tenue : elle redevient active dès maintenant.
+                self.suppressed[other] = false;
+                SnapAction::PressOther(other)
             } else {
                 SnapAction::Pass
             }
@@ -189,10 +201,10 @@ static HOOK_STARTED: OnceLock<()> = OnceLock::new();
 
 #[cfg(windows)]
 mod hook {
-    use super::{KEY_RX, KEY_TX, KeyEvent, SNAP_SCANS, SnapAction, SnapState};
+    use super::{KEY_RX, KEY_TX, KeyEvent, SNAP_SCANS_DEFAULT, SnapAction, SnapState};
     use crate::macros::HOTKEYS;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
     use std::sync::mpsc::channel;
     use std::sync::Mutex;
     use std::thread;
@@ -201,6 +213,15 @@ mod hook {
     pub static HOOK_OK: AtomicBool = AtomicBool::new(false);
     /// Snap Tap logiciel actif.
     static SNAP_ON: AtomicBool = AtomicBool::new(false);
+    /// Codes scan des deux touches choisies pour le Snap Tap : celle de l'indice 0 dans les
+    /// 16 bits de poids faible, celle de l'indice 1 dans les 16 bits de poids fort. Lu sans
+    /// verrou par le crochet à chaque appui.
+    static SNAP_PAIR: AtomicU32 = AtomicU32::new(SNAP_SCANS_DEFAULT[0] as u32 | ((SNAP_SCANS_DEFAULT[1] as u32) << 16));
+
+    fn snap_pair() -> [u16; 2] {
+        let v = SNAP_PAIR.load(Ordering::Relaxed);
+        [(v & 0xFFFF) as u16, (v >> 16) as u16]
+    }
     static SNAP: Mutex<SnapState> = Mutex::new(SnapState { phys: [false, false], suppressed: [false, false] });
     /// Enregistrement de macro en cours : toutes les touches sont avalées et transmises.
     static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -297,11 +318,12 @@ mod hook {
                             }
                         }
                     }
-                    // Snap Tap : touches opposées (positions physiques A / D).
+                    // Snap Tap : les deux touches opposées choisies par l'utilisateur.
                     if SNAP_ON.load(Ordering::Relaxed) && !extended {
-                        let idx = if scan == SNAP_SCANS[0] as u32 {
+                        let scans = snap_pair();
+                        let idx = if scan == scans[0] as u32 {
                             Some(0usize)
-                        } else if scan == SNAP_SCANS[1] as u32 {
+                        } else if scan == scans[1] as u32 {
                             Some(1usize)
                         } else {
                             None
@@ -313,7 +335,12 @@ mod hook {
                                     SnapAction::Swallow => return 1,
                                     SnapAction::ReleaseOther(other) => {
                                         // Relâche l'autre touche avant de laisser passer le nouvel appui.
-                                        inject(SNAP_SCANS[other], false, false);
+                                        inject(scans[other], false, false);
+                                    }
+                                    SnapAction::PressOther(other) => {
+                                        // Réenclenche l'autre touche, toujours tenue, juste après avoir
+                                        // laissé passer le relâchement de la touche active.
+                                        inject(scans[other], false, true);
                                     }
                                 }
                             }
@@ -346,7 +373,10 @@ mod hook {
         let _ = thread::Builder::new().name("razer-rust-clavier".into()).spawn(hook_thread);
     }
 
-    pub fn set_snap(on: bool) {
+    /// Active ou coupe le Snap Tap et retient la paire de touches (codes scan) à surveiller.
+    /// L'état repart de zéro : aucune touche n'est considérée comme tenue au moment du changement.
+    pub fn set_snap(on: bool, scans: [u16; 2]) {
+        SNAP_PAIR.store(scans[0] as u32 | ((scans[1] as u32) << 16), Ordering::Relaxed);
         SNAP_ON.store(on, Ordering::Relaxed);
         if let Ok(mut st) = SNAP.lock() {
             st.reset();
@@ -392,12 +422,13 @@ pub fn hook_installed() -> bool {
     }
 }
 
-/// Active ou coupe le Snap Tap logiciel.
-pub fn set_snap_tap(on: bool) {
+/// Active ou coupe le Snap Tap logiciel sur la paire de touches choisie (codes scan du clavier,
+/// non étendus : par exemple [0x1E, 0x20] pour les positions physiques de A et D).
+pub fn set_snap_tap(on: bool, scans: [u16; 2]) {
     #[cfg(windows)]
-    hook::set_snap(on);
+    hook::set_snap(on, scans);
     #[cfg(not(windows))]
-    let _ = on;
+    let _ = (on, scans);
 }
 
 /// Active ou coupe l'enregistrement de macro (les touches sont alors avalées).
@@ -754,6 +785,30 @@ mod tests {
         assert_eq!(s.on_key(1, false), SnapAction::Swallow);
         assert_eq!(s.on_key(0, false), SnapAction::Pass);
         // État revenu au repos.
+        assert_eq!(s, SnapState::default());
+
+        // Réenclenchement : Q tenu, puis D appuyé (Q relâché), puis D relâché sans avoir lâché Q.
+        assert_eq!(s.on_key(0, true), SnapAction::Pass);
+        assert_eq!(s.on_key(1, true), SnapAction::ReleaseOther(0));
+        // Relâcher D réenclenche Q, toujours tenu.
+        assert_eq!(s.on_key(1, false), SnapAction::PressOther(0));
+        assert_eq!(s.phys, [true, false]);
+        assert_eq!(s.suppressed, [false, false]);
+        // Q redevient la touche active : une répétition de Q passe.
+        assert_eq!(s.on_key(0, true), SnapAction::Pass);
+        // D ré-appuyé : Q est de nouveau relâché.
+        assert_eq!(s.on_key(1, true), SnapAction::ReleaseOther(0));
+        // Q relâché physiquement pendant que D est tenu : avalé, D reste active et se relâche normalement.
+        assert_eq!(s.on_key(0, false), SnapAction::Swallow);
+        assert_eq!(s.on_key(1, false), SnapAction::Pass);
+        // Relâcher D quand Q a déjà été relâché physiquement : simple passage, pas de réenclenchement.
+        assert_eq!(s.on_key(0, true), SnapAction::Pass);
+        assert_eq!(s.on_key(1, true), SnapAction::ReleaseOther(0));
+        assert_eq!(s.on_key(0, false), SnapAction::Swallow);
+        assert_eq!(s.on_key(1, false), SnapAction::Pass);
+        // Relâcher la touche active alors que l'autre n'a jamais été enfoncée : rien à réenclencher.
+        assert_eq!(s.on_key(1, true), SnapAction::Pass);
+        assert_eq!(s.on_key(1, false), SnapAction::Pass);
         assert_eq!(s, SnapState::default());
         // Deux touches jamais tenues en même temps : rien n'est avalé.
         assert_eq!(s.on_key(0, true), SnapAction::Pass);

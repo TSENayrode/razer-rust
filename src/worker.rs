@@ -15,6 +15,7 @@ use crate::macros::{self, Macro, MacroEvent};
 use crate::profiles::{self, Profile};
 use crate::razer::{ButtonMap, DpiStage, Effect, RazerDevice};
 use crate::reactive::{self, Frame, KeyEvent, Reactive, ReactiveTune, FRAME_INTERVAL};
+use crate::tray;
 
 /// Délai entre deux rafraîchissements automatiques (batterie, présence).
 const AUTO_REFRESH: Duration = Duration::from_secs(8);
@@ -22,6 +23,16 @@ const AUTO_REFRESH: Duration = Duration::from_secs(8);
 const DPI_WATCH: Duration = Duration::from_millis(650);
 /// Relecture du volume / muet du casque et du micro (pour suivre les changements faits ailleurs).
 const AUDIO_POLL: Duration = Duration::from_secs(3);
+/// Cadence de lecture du niveau du micro quand le vumètre est affiché (environ 14 fois par seconde).
+const MIC_POLL: Duration = Duration::from_millis(70);
+/// Alerte « batterie faible » : déclenchée à partir de ce niveau (%), effacée au retour à ce seuil (%).
+pub const BATT_LOW: u8 = 20;
+const BATT_OK: u8 = 25;
+/// Éclairage d'alerte : respiration rouge lente sur la souris.
+const BATT_ALERT_RGB: (u8, u8, u8) = (0xFF, 0x30, 0x30);
+const BATT_ALERT_SPEED: u8 = 4;
+/// Effet remis par défaut sur la souris si l'utilisateur n'a encore rien choisi (Fixe vert).
+const DEFAULT_EFFECT: (Effect, (u8, u8, u8), u8) = (Effect::Static, (0x44, 0xD6, 0x2C), 2);
 /// Réveil régulier pour vider la file du crochet clavier (toujours actif : Snap Tap, raccourcis, réactif).
 const HOOK_POLL: Duration = Duration::from_millis(40);
 /// Réveil pendant un enregistrement de macro : plus court pour noter les délais avec précision.
@@ -42,8 +53,12 @@ pub enum Command {
     SetReactive { pid: u16, on: bool, restore: Effect, rgb: (u8, u8, u8), speed: u8, tune: ReactiveTune },
     /// Réglages du réactif (vitesse, halo, couleurs aléatoires ou fixes), appliqués tout de suite.
     SetReactiveTune { tune: ReactiveTune },
-    /// Active ou coupe le Snap Tap logiciel (dernier appui prioritaire entre les deux touches A/D).
-    SetSnapTap { on: bool },
+    /// Active ou coupe le Snap Tap logiciel sur la paire de touches choisie (codes scan) : entre
+    /// ces deux touches, la dernière enfoncée est toujours prioritaire.
+    SetSnapTap { on: bool, scans: [u16; 2] },
+    /// Choix d'une des deux touches du Snap Tap : Some(i) attend la prochaine touche physique
+    /// pour le côté i (0 ou 1) et la renvoie par l'événement SnapKey ; None annule l'attente.
+    SnapTapCapture { index: Option<usize> },
     /// Commence l'enregistrement d'une macro (nom, raccourci de lecture 0 ou F6–F12).
     MacroRecordStart { name: String, hotkey: u16 },
     /// Arrête l'enregistrement de macro ; save = vrai pour l'enregistrer, faux pour l'abandonner.
@@ -57,6 +72,12 @@ pub enum Command {
     /// Casque / micro : volume (0 à 1) ou sourdine du périphérique audio par défaut de Windows.
     SetVolume { input: bool, volume: f32 },
     SetMute { input: bool, mute: bool },
+    /// Casque : choisit la sortie audio par défaut de Windows (id d'un périphérique de sortie).
+    SetOutput { id: String },
+    /// Casque : balance gauche / droite de la sortie par défaut (-1 à +1, 0 = centré).
+    SetBalance { balance: f32 },
+    /// Vrai quand l'interface affiche le vumètre du micro : son niveau est alors lu en continu.
+    WatchMic { on: bool },
     /// Applique un profil enregistré à un appareil.
     ApplyProfile { pid: u16, profile: Profile },
 }
@@ -70,10 +91,15 @@ pub enum Event {
     ReactiveFrame(Frame),
     /// État du casque (sortie) et du micro (entrée).
     Audio(AudioState),
+    /// Niveau instantané du micro par défaut (0 à 1), envoyé seulement quand le vumètre est affiché.
+    MicLevel(f32),
     /// Liste complète des macros enregistrées (après chargement ou modification).
     Macros(Vec<Macro>),
     /// Vrai quand un enregistrement de macro est en cours.
     MacroRecording(bool),
+    /// Touche choisie pour le Snap Tap : côté `index` (0 ou 1) et code scan retenu
+    /// (`None` = choix annulé avec Échap).
+    SnapKey { index: usize, scan: Option<u16> },
 }
 
 /// Bouton de souris : son action sur la couche normale et sur la couche HyperShift.
@@ -162,6 +188,70 @@ struct Recording {
     started: Instant,
 }
 
+/// Lissage de la lecture de batterie, appareil par appareil.
+///
+/// La Basilisk V3 X HyperSpeed renvoie un pourcentage (0 à 255) calibré pour des piles
+/// alcalines. Avec des piles rechargeables (NiMH, 1,2 V au lieu de 1,5 V), la tension
+/// remonte dès que la souris se repose : le pourcentage affiché fait alors des bonds
+/// incohérents (par exemple 40 % → 85 % → 35 %). On ne peut pas lire la tension brute ni
+/// corriger le calcul du firmware ; on filtre donc les sauts :
+/// - une petite baisse (≤ 3 points) est acceptée tout de suite : la jauge descend normalement ;
+/// - une hausse ou une grosse baisse isolée n'est affichée que si la lecture suivante la
+///   confirme (à 1 point près) ; sinon on garde la valeur précédente ;
+/// - en charge, la valeur est acceptée telle quelle (elle monte vraiment).
+#[derive(Debug, Clone, Copy, Default)]
+struct BattSmooth {
+    /// Dernière valeur affichée.
+    shown: Option<u8>,
+    /// Valeur en attente de confirmation par la lecture suivante.
+    pending: Option<u8>,
+}
+
+impl BattSmooth {
+    /// Intègre une lecture brute (0 à 100) et renvoie la valeur à afficher.
+    fn push(&mut self, raw: u8, charging: bool) -> u8 {
+        let raw = raw.min(100);
+        let Some(shown) = self.shown else {
+            self.shown = Some(raw);
+            return raw;
+        };
+        if charging || raw == shown {
+            self.shown = Some(raw);
+            self.pending = None;
+            return raw;
+        }
+        // Hausse, ou baisse de plus de 3 points : il faut une deuxième lecture concordante.
+        if raw > shown || shown - raw > 3 {
+            match self.pending {
+                Some(v) if v.abs_diff(raw) <= 1 => {
+                    self.shown = Some(raw);
+                    self.pending = None;
+                    raw
+                }
+                _ => {
+                    self.pending = Some(raw);
+                    shown
+                }
+            }
+        } else {
+            // Petite baisse : acceptée immédiatement.
+            self.shown = Some(raw);
+            self.pending = None;
+            raw
+        }
+    }
+}
+
+/// État de l'alerte « batterie faible » d'une souris.
+#[derive(Debug, Clone, Copy, Default)]
+struct BattAlert {
+    /// Alerte en cours : la souris clignote en rouge et l'effet choisi par l'utilisateur est masqué.
+    active: bool,
+    /// L'utilisateur a choisi lui-même un autre éclairage pendant l'alerte : on ne la réaffiche
+    /// plus avant que la batterie ne soit remontée (ou remise en charge).
+    muted: bool,
+}
+
 struct Worker {
     tx: Sender<Event>,
     ctx: egui::Context,
@@ -169,6 +259,10 @@ struct Worker {
     states: HashMap<u16, DeviceState>,
     reactive: Option<ActiveReactive>,
     tune: ReactiveTune,
+    /// Snap Tap : état demandé, paire de touches (codes scan) et côté en attente de capture.
+    snap_on: bool,
+    snap_scans: [u16; 2],
+    snap_capture: Option<usize>,
     hook_rx: Option<Receiver<KeyEvent>>,
     macros: Vec<Macro>,
     recording: Option<Recording>,
@@ -176,8 +270,21 @@ struct Worker {
     hotkey_down: bool,
     audio_ready: bool,
     last_audio: Instant,
+    /// Dernière balance gauche / droite appliquée à la sortie (0 = centré), réappliquée après
+    /// chaque changement de volume car Windows remet alors les deux canaux au même niveau.
+    balance: f32,
+    /// Vrai quand l'interface affiche le vumètre du micro : le niveau est lu à cadence rapide.
+    mic_watch: bool,
+    last_mic: Instant,
     last_watch: Instant,
     watch_interval: Duration,
+    /// Lissage de la batterie, par appareil.
+    batt_smooth: HashMap<u16, BattSmooth>,
+    /// Alerte batterie faible, par appareil.
+    batt_alert: HashMap<u16, BattAlert>,
+    /// Dernier effet d'éclairage choisi par l'utilisateur, par appareil : remis à la fin d'une
+    /// alerte batterie faible.
+    last_effect: HashMap<u16, (Effect, (u8, u8, u8), u8)>,
 }
 
 impl Worker {
@@ -235,11 +342,18 @@ impl Worker {
             if self.reactive.as_ref().map(|r| r.pid) == Some(pid) {
                 self.reactive = None;
             }
+            // Batterie : au prochain branchement, la première lecture sera reprise telle quelle.
+            self.batt_smooth.remove(&pid);
             return state;
         }
         if let Err(e) = self.device(pid) {
+            // Appareil injoignable (souris sans fil endormie…) : on garde la dernière batterie connue.
+            let last = self.batt_smooth.get(&pid).and_then(|b| b.shown);
             if def.battery {
-                state.battery = Some(Err(e.clone()));
+                state.battery = Some(match last {
+                    Some(s) => Ok(s),
+                    None => Err(e.clone()),
+                });
                 state.charging = Some(Err(e.clone()));
             }
             if def.dpi {
@@ -253,10 +367,6 @@ impl Worker {
             return state;
         }
         let dev = self.handles.get(&pid).unwrap();
-        if def.battery {
-            state.battery = Some(dev.get_battery());
-            state.charging = Some(dev.get_charging());
-        }
         if def.dpi {
             state.dpi = Some(dev.get_dpi());
             state.stages = Some(dev.get_dpi_stages());
@@ -266,8 +376,98 @@ impl Worker {
         if def.lighting {
             state.brightness = Some(dev.get_brightness(def.led));
         }
+        // Batterie lue en dernier : les commandes précédentes (DPI, luminosité…) réveillent la
+        // souris sans fil endormie. Une lecture ratée est retentée une fois, et si elle échoue
+        // encore on garde la dernière valeur connue plutôt que « Lecture impossible ».
+        let mut batt_level: Option<u8> = None;
+        if def.battery {
+            let charging = dev.get_charging();
+            let is_charging = matches!(charging, Ok(true));
+            let mut raw = dev.get_battery();
+            if raw.is_err() {
+                raw = dev.get_battery();
+            }
+            let smooth = self.batt_smooth.entry(pid).or_default();
+            state.battery = Some(match raw {
+                Ok(v) => {
+                    // Pourcentage lissé : les bonds dus aux piles rechargeables sont filtrés.
+                    let shown = smooth.push(v, is_charging);
+                    batt_level = Some(shown);
+                    Ok(shown)
+                }
+                Err(e) => match smooth.shown {
+                    Some(shown) => Ok(shown),
+                    None => Err(e),
+                },
+            });
+            state.charging = Some(charging);
+        }        // Batterie faible (souris) : éclairage rouge clignotant + notifications.
+        if let Some(level) = batt_level {
+            let charging = matches!(state.charging, Some(Ok(true)));
+            self.check_battery_alert(pid, level, charging);
+        }
         state.reactive = self.reactive.as_ref().map(|r| r.pid) == Some(pid);
         state
+    }
+
+    /// Alerte « batterie faible » d'une souris :
+    /// - au premier passage sous 20 % (hors charge), la souris clignote en rouge, un message
+    ///   s'affiche dans l'application et une notification Windows est envoyée ;
+    /// - dès que la batterie remonte à 25 % ou que la souris est en charge, l'effet d'éclairage
+    ///   choisi par l'utilisateur est remis ;
+    /// - si l'utilisateur choisit lui-même un autre effet pendant l'alerte, elle s'arrête et ne
+    ///   revient qu'après être repassée par le seuil de retour à la normale.
+    fn check_battery_alert(&mut self, pid: u16, level: u8, charging: bool) {
+        let Some(def) = by_pid(pid) else { return };
+        if !(def.battery && def.lighting) {
+            return;
+        }
+        let alert = *self.batt_alert.entry(pid).or_default();
+        if charging || level >= BATT_OK {
+            if alert.muted {
+                if let Some(a) = self.batt_alert.get_mut(&pid) {
+                    a.muted = false;
+                }
+            }
+            if alert.active && self.restore_effect(pid) {
+                // L'effet d'origine est revenu : l'alerte est terminée.
+                if let Some(a) = self.batt_alert.get_mut(&pid) {
+                    a.active = false;
+                }
+            }
+            return;
+        }
+        if level > BATT_LOW || alert.active || alert.muted {
+            return;
+        }
+        let Ok(dev) = self.device(pid) else { return };
+        if dev.set_effect(def.led, Effect::Breathing, BATT_ALERT_RGB, BATT_ALERT_SPEED).is_err() {
+            return;
+        }
+        if let Some(a) = self.batt_alert.get_mut(&pid) {
+            a.active = true;
+        }
+        self.toast(
+            false,
+            format!(
+                "Batterie faible ({level} %) : rechargez ou remplacez les piles. L'éclairage de la souris clignote en rouge jusqu'au retour au-dessus de {BATT_OK} %."
+            ),
+        );
+        tray::notify(
+            "Razer-Rust · batterie faible",
+            &format!("{} : batterie à {level} %. Rechargez ou remplacez les piles.", def.name),
+        );
+    }
+
+    /// Remet sur l'appareil l'effet d'éclairage choisi par l'utilisateur (ou le vert par défaut).
+    /// Renvoie vrai si l'écriture a réussi.
+    fn restore_effect(&mut self, pid: u16) -> bool {
+        let Some(def) = by_pid(pid) else { return false };
+        let (effect, rgb, speed) = self.last_effect.get(&pid).copied().unwrap_or(DEFAULT_EFFECT);
+        match self.device(pid) {
+            Ok(dev) => dev.set_effect(def.led, effect, rgb, speed).is_ok(),
+            Err(_) => false,
+        }
     }
 
     /// Vérifie la présence (énumération HID, avec découverte des nouveaux produits Razer) puis
@@ -338,6 +538,18 @@ impl Worker {
                     Ok(dev) => dev.set_effect(def.led, effect, rgb, speed),
                     Err(e) => Err(e),
                 };
+                if result.is_ok() {
+                    // Effet retenu : c'est lui qui sera remis après une alerte de batterie faible.
+                    self.last_effect.insert(pid, (effect, rgb, speed));
+                    // Choix fait pendant une alerte : on laisse le choix de l'utilisateur et on ne
+                    // réaffiche plus le rouge avant que la batterie ne soit remontée au-dessus du seuil.
+                    if let Some(alert) = self.batt_alert.get_mut(&pid) {
+                        if alert.active {
+                            alert.active = false;
+                            alert.muted = true;
+                        }
+                    }
+                }
                 self.after_write(pid, result, format!("Effet « {} » appliqué", effect.label()));
             }
             Command::SetButtonMap { pid, button, layer, map } => {
@@ -405,23 +617,44 @@ impl Worker {
             Command::SetReactiveTune { tune } => {
                 self.tune = norm_tune(tune);
             }
-            Command::SetSnapTap { on } => {
-                reactive::set_snap_tap(on);
+            Command::SetSnapTap { on, scans } => {
+                // Un choix de touche en cours est abandonné : l'état demandé le remplace.
+                self.snap_capture = None;
+                self.snap_on = on;
+                self.snap_scans = scans;
+                reactive::set_snap_tap(on, scans);
                 let ok = !on || self.wait_hook();
                 if ok {
                     self.toast(
                         true,
                         if on {
-                            "Snap Tap activé : entre les deux touches A/D (positions physiques), la dernière enfoncée est toujours prioritaire".to_string()
+                            "Snap Tap activé : la dernière touche enfoncée est prioritaire ; si tu relâches l'autre, elle reprend la main".to_string()
                         } else {
                             "Snap Tap désactivé".to_string()
                         },
                     );
                 } else {
-                    reactive::set_snap_tap(false);
+                    self.snap_on = false;
+                    reactive::set_snap_tap(false, scans);
                     self.toast(false, "Le crochet clavier n'a pas pu être installé : Snap Tap indisponible".to_string());
                 }
             }
+            Command::SnapTapCapture { index } => match index {
+                Some(i) if i < 2 => {
+                    if self.wait_hook() {
+                        // Pendant le choix, le crochet laisse passer les touches sans les intercepter.
+                        self.snap_capture = Some(i);
+                        reactive::set_snap_tap(false, self.snap_scans);
+                    } else {
+                        self.snap_capture = None;
+                        self.toast(false, "Le crochet clavier n'a pas pu être installé : choix de touche impossible".to_string());
+                    }
+                }
+                _ => {
+                    self.snap_capture = None;
+                    reactive::set_snap_tap(self.snap_on, self.snap_scans);
+                }
+            },
             Command::MacroRecordStart { name, hotkey } => self.start_recording(name, hotkey),
             Command::MacroRecordStop { save } => self.finish_recording(save, false),
             Command::MacroPlay { name } => match self.macros.iter().find(|m| m.name == name).cloned() {
@@ -439,7 +672,14 @@ impl Worker {
             Command::MacroSetHotkey { name, hotkey } => self.set_macro_hotkey(&name, hotkey),
             Command::SetVolume { input, volume } => {
                 let flow = if input { audio::INPUT } else { audio::OUTPUT };
-                let r = if self.audio_ready { audio::set_volume(flow, volume) } else { Err("audio Windows indisponible".to_string()) };
+                let r = if self.audio_ready {
+                    audio::set_volume(flow, volume).and_then(|()| {
+                        // Changer le volume maître remet les deux canaux au même niveau : on réapplique la balance.
+                        if input { Ok(()) } else { audio::apply_balance(audio::OUTPUT, self.balance) }
+                    })
+                } else {
+                    Err("audio Windows indisponible".to_string())
+                };
                 match r {
                     Ok(()) => self.poll_audio(),
                     Err(e) => self.toast(false, format!("Échec : {e}")),
@@ -451,6 +691,38 @@ impl Worker {
                 match r {
                     Ok(()) => self.poll_audio(),
                     Err(e) => self.toast(false, format!("Échec : {e}")),
+                }
+            }
+            Command::SetBalance { balance } => {
+                let b = balance.clamp(-1.0, 1.0);
+                self.balance = b;
+                let r = if self.audio_ready { audio::apply_balance(audio::OUTPUT, b) } else { Err("audio Windows indisponible".to_string()) };
+                match r {
+                    Ok(()) => self.poll_audio(),
+                    Err(e) => self.toast(false, format!("Échec : {e}")),
+                }
+            }
+            Command::SetOutput { id } => {
+                let r = if self.audio_ready { audio::set_default_output(&id) } else { Err("audio Windows indisponible".to_string()) };
+                match r {
+                    Ok(()) => {
+                        // La nouvelle sortie a sa propre balance : poll_audio la relit et la retient.
+                        let name = audio::read(audio::OUTPUT).map(|e| e.name).unwrap_or_else(|_| "nouvelle sortie".to_string());
+                        self.poll_audio();
+                        self.toast(true, format!("Sortie audio : {name}"));
+                    }
+                    Err(e) => self.toast(false, format!("Échec : {e}")),
+                }
+            }
+            Command::WatchMic { on } => {
+                self.mic_watch = on;
+                self.last_mic = Instant::now();
+                if !on {
+                    self.emit(Event::MicLevel(0.0));
+                } else if self.audio_ready {
+                    if let Ok(p) = audio::input_peak() {
+                        self.emit(Event::MicLevel(p));
+                    }
                 }
             }
             Command::ApplyProfile { pid, profile } => self.apply_profile(pid, profile),
@@ -595,7 +867,7 @@ impl Worker {
         match self.device(pid) {
             Ok(dev) => {
                 if need_custom {
-                    match dev.set_custom_effect(def.led) {
+                    match dev.arm_custom_frame() {
                         Ok(()) => armed_now = true,
                         Err(e) => result = Err(e),
                     }
@@ -667,14 +939,20 @@ impl Worker {
         self.watch_interval = if any_ok { DPI_WATCH } else { (self.watch_interval * 2).min(AUTO_REFRESH) };
     }
 
-    /// Relit le volume / muet du casque et du micro, et prévient l'interface.
+    /// Relit le volume / muet du casque et du micro, la liste des sorties, et prévient l'interface.
     fn poll_audio(&mut self) {
         if !self.audio_ready {
             return;
         }
+        let output = audio::read(audio::OUTPUT);
+        if let Ok(ep) = &output {
+            // La balance retenue suit toujours celle de la sortie par défaut (qui change de périphérique).
+            self.balance = ep.balance;
+        }
         let state = AudioState {
-            output: Some(audio::read(audio::OUTPUT)),
+            output: Some(output),
             input: Some(audio::read(audio::INPUT)),
+            outputs: audio::list_outputs(),
         };
         self.emit(Event::Audio(state));
     }
@@ -737,6 +1015,21 @@ impl Worker {
     /// Un appui ou un relâchement arrive du crochet : enregistrement de macro, raccourci ou réactif.
     fn on_key_event(&mut self, ev: KeyEvent) {
         if ev.injected {
+            return;
+        }
+        // 0) Choix d'une touche du Snap Tap : la prochaine touche physique non étendue est retenue.
+        //    Échap annule ; une touche déjà utilisée par l'autre côté est ignorée (on reste en attente).
+        //    L'application applique ensuite le choix par SetSnapTap, ce qui réarme le Snap Tap.
+        if let Some(index) = self.snap_capture {
+            if ev.down && !ev.extended && ev.scan != 0 {
+                if ev.scan == 0x01 {
+                    self.snap_capture = None;
+                    self.emit(Event::SnapKey { index, scan: None });
+                } else if ev.scan as u16 != self.snap_scans[1 - index] {
+                    self.snap_capture = None;
+                    self.emit(Event::SnapKey { index, scan: Some(ev.scan as u16) });
+                }
+            }
             return;
         }
         // 1) Enregistrement de macro : chaque appui / relâchement est noté avec son délai.
@@ -913,14 +1206,23 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                 states: HashMap::new(),
                 reactive: None,
                 tune: ReactiveTune::default(),
+                snap_on: false,
+                snap_scans: reactive::SNAP_SCANS_DEFAULT,
+                snap_capture: None,
                 hook_rx: reactive::take_receiver(),
                 macros: loaded,
                 recording: None,
                 hotkey_down: false,
                 audio_ready,
                 last_audio: Instant::now(),
+                balance: 0.0,
+                mic_watch: false,
+                last_mic: Instant::now(),
                 last_watch: Instant::now(),
                 watch_interval: DPI_WATCH,
+                batt_smooth: HashMap::new(),
+                batt_alert: HashMap::new(),
+                last_effect: HashMap::new(),
             };
             worker.emit(Event::Macros(worker.macros.clone()));
             worker.poll_audio();
@@ -942,6 +1244,10 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                 timeout = timeout.min(worker.watch_interval.saturating_sub(worker.last_watch.elapsed()));
                 if worker.audio_ready {
                     timeout = timeout.min(AUDIO_POLL.saturating_sub(worker.last_audio.elapsed()));
+                }
+                if worker.mic_watch {
+                    // Vumètre affiché : le niveau du micro est relu souvent, sinon on ne se réveille pas pour lui.
+                    timeout = timeout.min(MIC_POLL.saturating_sub(worker.last_mic.elapsed()));
                 }
                 match cmd_rx.recv_timeout(timeout.max(Duration::from_millis(5))) {
                     Ok(cmd) => worker.handle(cmd),
@@ -971,6 +1277,12 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                     worker.last_audio = Instant::now();
                     worker.poll_audio();
                 }
+                if worker.audio_ready && worker.mic_watch && worker.last_mic.elapsed() >= MIC_POLL {
+                    worker.last_mic = Instant::now();
+                    if let Ok(peak) = audio::input_peak() {
+                        worker.emit(Event::MicLevel(peak));
+                    }
+                }
                 if last_refresh.elapsed() >= AUTO_REFRESH {
                     worker.refresh();
                     last_refresh = Instant::now();
@@ -981,4 +1293,43 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
             }
         })
         .expect("impossible de lancer le thread de fond");
+}
+
+#[cfg(test)]
+mod batt_tests {
+    use super::BattSmooth;
+
+    #[test]
+    fn lissage_piles_rechargeables() {
+        let mut s = BattSmooth::default();
+        // Première lecture reprise telle quelle.
+        assert_eq!(s.push(60, false), 60);
+        assert_eq!(s.push(60, false), 60);
+        // Petite baisse : acceptée tout de suite (la jauge descend normalement).
+        assert_eq!(s.push(58, false), 58);
+        assert_eq!(s.push(55, false), 55);
+        // Hausse isolée (la tension remonte quand la souris se repose) : ignorée.
+        assert_eq!(s.push(85, false), 55);
+        // Grosse baisse isolée : ignorée aussi.
+        assert_eq!(s.push(20, false), 55);
+        // Retour à une valeur normale : la candidate aberrante est oubliée.
+        assert_eq!(s.push(55, false), 55);
+        assert_eq!(s.push(54, false), 54);
+        // Grosse baisse confirmée par deux lectures : acceptée à la deuxième.
+        assert_eq!(s.push(20, false), 54);
+        assert_eq!(s.push(19, false), 19);
+        // Hausse confirmée par deux lectures concordantes : acceptée à la deuxième.
+        assert_eq!(s.push(40, false), 19);
+        assert_eq!(s.push(41, false), 41);
+        // Petite baisse de 1 point : acceptée tout de suite.
+        assert_eq!(s.push(40, false), 40);
+        // Hausse isolée (90) : ignorée tant qu'elle n'est pas confirmée.
+        assert_eq!(s.push(90, false), 40);
+        assert_eq!(s.push(90, false), 90);
+        // En charge, toute valeur est acceptée immédiatement (la batterie monte vraiment).
+        assert_eq!(s.push(30, true), 30);
+        assert_eq!(s.push(100, true), 100);
+        // Valeurs bornées à 100.
+        assert_eq!(s.push(250, true), 100);
+    }
 }
