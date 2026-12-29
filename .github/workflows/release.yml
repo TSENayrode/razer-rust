@@ -77,7 +77,7 @@ jobs:
           Aucune image ni ressource externe n'est requise.
 
           Images produit (c) Razer, utilisees pour illustrer vos appareils.
-         "@ | Set-Content -Path "$dir\LISEZMOI.txt" -Encoding UTF8
+          "@ | Set-Content -Path "$dir\LISEZMOI.txt" -Encoding UTF8
           Compress-Archive -Path $dir -DestinationPath "dist\razer-lite-$v-portable.zip" -Force
           Get-ChildItem dist | Format-Table Name, Length
 
