@@ -172,7 +172,7 @@ impl Drop for Com {
 }
 
 /// État d'un périphérique audio (sortie ou entrée).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Endpoint {
     pub name: String,
     /// Identifiant Windows du périphérique (« {0.0.0.00000000}.{…} »).
@@ -194,7 +194,7 @@ pub struct OutputDevice {
 }
 
 /// État audio lu par le thread de fond.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioState {
     pub output: Option<Result<Endpoint, String>>,
     pub input: Option<Result<Endpoint, String>>,

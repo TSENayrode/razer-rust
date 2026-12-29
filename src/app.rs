@@ -15,6 +15,7 @@ use crate::audio::AudioState;
 use crate::devices::{DeviceDef, DeviceKind};
 use crate::layout::{self, LayoutInfo};
 use crate::macros::{self, Macro};
+use crate::mousehold::{self, HoldAction, HoldCfg};
 use crate::piles;
 use crate::profiles::{self, ButtonCfg, Profile};
 use crate::rgbprofiles::{self, KeyColor, RgbProfile};
@@ -26,6 +27,8 @@ use crate::worker::{ButtonSlot, Command, DeviceState, Event};
 const HEADSET_ID: u16 = 0xFFFF;
 /// Identifiant réservé du pseudo-appareil « Macros » (raccourcis clavier), hors appareils Razer.
 const MACROS_ID: u16 = 0xFFFE;
+/// Identifiant réservé de l'écran de recherche de connexion (aucun appareil Razer détecté).
+const WELCOME_ID: u16 = 0xFFFD;
 
 // ---- Photos réelles des appareils (incorporées dans l'exécutable, aucune image externe requise) ----
 // Souris : Basilisk V3 X HyperSpeed détourée (355 × 608, RGBA). Clavier : Huntsman Mini (840 × 301, RGBA).
@@ -55,6 +58,8 @@ const WARN: Color32 = Color32::from_rgb(0xFF, 0xB0, 0x2E);
 const DANGER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x5C);
 
 const TOAST_DURATION: Duration = Duration::from_secs(4);
+/// Durée du fondu de sortie du toast, à la fin de TOAST_DURATION.
+const TOAST_FADE: Duration = Duration::from_millis(500);
 
 const DPI_PRESETS: [u16; 6] = [400, 800, 1600, 3200, 6400, 12000];
 const SWATCHES: [(u8, u8, u8); 9] = [
@@ -282,9 +287,8 @@ struct Edit {
     reactive_speed: u8,
     reactive_bloom: u8,
     reactive_random: bool,
-    /// Calculateur de piles (souris) : capacité des piles (mAh) et autonomie d'une charge (heures).
+    /// Calculateur de piles (souris) : capacité des piles (mAh) ; l'autonomie en est déduite.
     pile_cap: u32,
-    pile_auto: f32,
     /// Vrai une fois les valeurs reprises de la configuration enregistrée par le worker.
     pile_init: bool,
 }
@@ -310,7 +314,6 @@ impl Edit {
             reactive_bloom: 60,
             reactive_random: true,
             pile_cap: piles::DEFAULT_CAPACITY_MAH,
-            pile_auto: piles::DEFAULT_AUTONOMY_H,
             pile_init: false,
         }
     }
@@ -408,6 +411,9 @@ pub struct App {
     edits: HashMap<u16, Edit>,
     present: Vec<u16>,
     selected: u16,
+    /// Vrai quand l'écran de recherche de connexion est affiché : aucun appareil Razer détecté,
+    /// on ne montre alors rien de l'installation d'origine (ni la souris, ni le clavier).
+    welcome: bool,
     toast: Option<Toast>,
     started: bool,
     // -- Casque & micro (audio Windows) --
@@ -431,6 +437,8 @@ pub struct App {
     /// Position dont la touche est en cours de choix (égale au nombre de touches = ajout d'une
     /// nouvelle touche) : en attente de l'appui suivant.
     snap_capture: Option<usize>,
+    // -- Souris : raccourcis sur appui long (bouton maintenu au-delà d'un seuil), enregistrés et actifs au démarrage --
+    mouse_hold: HoldCfg,
     // -- Profils RGB par jeu (clavier) : une couleur par touche, affichée quand le jeu est au premier plan --
     rgb_auto: bool,
     rgb_profiles: Vec<RgbProfile>,
@@ -487,7 +495,10 @@ impl App {
             states.insert(def.pid, DeviceState::initial(def));
             edits.insert(def.pid, Edit::new());
         }
-        let selected = std::env::var("RAZER_LITE_SELECT")
+        // Page choisie au lancement : variable RAZER_LITE_SELECT (tests, diagnostic), sinon l'écran
+        // de recherche de connexion. Rien de l'installation d'origine n'est montré tant qu'aucun
+        // appareil Razer n'est détecté ; dès qu'il y en a un, sa page s'ouvre toute seule.
+        let env_selected = std::env::var("RAZER_LITE_SELECT")
             .ok()
             .and_then(|v| {
                 let v = v.trim();
@@ -501,8 +512,9 @@ impl App {
             })
             .filter(|pid| {
                 *pid == HEADSET_ID || *pid == MACROS_ID || crate::devices::all().iter().any(|d| d.pid == *pid)
-            })
-            .unwrap_or(crate::devices::BASILISK.pid);
+            });
+        let welcome = env_selected.is_none();
+        let selected = env_selected.unwrap_or(crate::devices::BASILISK.pid);
         let profile_names = if selected == HEADSET_ID || selected == MACROS_ID { Vec::new() } else { profiles::list(selected) };
         // Profils RGB par jeu enregistrés (fichier %APPDATA%\RazerRust\rgb_profiles.json).
         let rgb_file = rgbprofiles::load();
@@ -517,6 +529,7 @@ impl App {
             edits,
             present: Vec::new(),
             selected,
+            welcome,
             toast: None,
             started: false,
             audio: None,
@@ -531,6 +544,7 @@ impl App {
             snap_tap: false,
             snap_scans: crate::reactive::SNAP_SCANS_DEFAULT.to_vec(),
             snap_capture: None,
+            mouse_hold: HoldCfg::default(),
             rgb_auto: rgb_auto_init,
             rgb_profiles: rgb_profiles_init,
             rgb_edit: None,
@@ -561,6 +575,36 @@ impl App {
         let _ = self.tx.send(cmd);
     }
 
+    /// Affiche la page d'un appareil (ou d'un outil) et abandonne l'écran de recherche.
+    fn open_page(&mut self, pid: u16) {
+        self.selected = pid;
+        self.welcome = false;
+        // La carte « Profils » affiche les profils enregistrés sur disque pour cet appareil.
+        self.profile_names = if pid == HEADSET_ID || pid == MACROS_ID { Vec::new() } else { profiles::list(pid) };
+        self.confirm_delete = None;
+        self.confirm_macro_delete = None;
+    }
+
+    /// La liste des appareils Razer branchés vient de changer. Sans aucun appareil, on n'affiche que
+    /// l'écran de recherche de connexion (rien de l'installation d'origine dans la barre latérale) ;
+    /// quand le premier appareil est branché, sa page s'ouvre toute seule.
+    fn on_presence(&mut self, list: Vec<u16>) {
+        let was_empty = self.present.is_empty();
+        self.present = list;
+        let on_tool = self.selected == HEADSET_ID || self.selected == MACROS_ID;
+        if self.present.is_empty() {
+            if !on_tool {
+                self.welcome = true;
+            }
+            return;
+        }
+        if was_empty && self.welcome {
+            if let Some(pid) = crate::devices::all().iter().map(|d| d.pid).find(|p| self.present.contains(p)) {
+                self.open_page(pid);
+            }
+        }
+    }
+
     fn drain_events(&mut self) {
         // Tous les événements en attente sont pris d'un coup (le verrou de la file n'est tenu
         // que le temps de la vider).
@@ -575,7 +619,7 @@ impl App {
         }
         for event in batch {
             match event {
-                Event::Presence(list) => self.present = list,
+                Event::Presence(list) => self.on_presence(list),
                 Event::Snapshot(state) => {
                     // Aperçu en direct : seulement quand le clavier Huntsman joue le mode réactif.
                     // Les instantanés des autres appareils (la souris, par exemple) ne doivent pas
@@ -606,7 +650,6 @@ impl App {
                         if let Some(cfg) = &state.piles {
                             if !edit.pile_init {
                                 edit.pile_cap = cfg.capacity_mah;
-                                edit.pile_auto = cfg.autonomy_h;
                                 edit.pile_init = true;
                             }
                         }
@@ -663,6 +706,7 @@ impl App {
                     self.snap_tap = s.snap_on;
                     self.snap_scans = s.snap_scans;
                     self.snap_capture = s.snap_capture;
+                    self.mouse_hold = s.mouse_hold;
                     if let Some((pid, restore, _rgb, speed)) = s.reactive {
                         let edit = self.edits.entry(pid).or_insert_with(Edit::new);
                         edit.effect = restore;
@@ -1667,6 +1711,43 @@ fn device_row(ui: &mut Ui, name: &str, subtitle: &str, connected: bool, selected
     resp
 }
 
+/// Anneau de recherche animé (écran de connexion) : halo néon et point qui tourne.
+fn search_ring(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    let radius = 34.0;
+    p.circle_filled(c, radius + 7.0, Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 22));
+    p.circle_stroke(c, radius, Stroke::new(2.0, TRACK));
+    // Comète de 14 points qui tourne autour de l'anneau (1 tour en ~2,4 s).
+    let t = ui.ctx().input(|i| i.time);
+    let head = (t * std::f64::consts::TAU / 2.4) as f32;
+    for k in 0..14 {
+        let a = head - k as f32 * 0.11;
+        let alpha = (1.0 - k as f32 / 14.0).powf(1.6);
+        let pos = Pos2::new(c.x + a.cos() * radius, c.y + a.sin() * radius);
+        p.circle_filled(pos, 2.6 - k as f32 * 0.08, ACCENT.gamma_multiply(alpha));
+    }
+    // Éclair central, comme dans le logo.
+    bolt(p, c, 26.0, ACCENT);
+}
+
+/// Ligne numérotée du guide de branchement (pastille verte + titre + explication).
+fn step_row(ui: &mut Ui, num: &str, title: &str, detail: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+        let p = ui.painter();
+        p.circle_filled(rect.center(), 13.0, ACCENT_DARK);
+        p.circle_stroke(rect.center(), 13.0, Stroke::new(1.0, ACCENT_BORDER));
+        p.text(rect.center(), Align2::CENTER_CENTER, num, FontId::proportional(13.0), ACCENT);
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).size(13.5).strong().color(TEXT));
+            ui.label(RichText::new(detail).size(12.5).color(MUTED));
+        });
+    });
+}
+
 /// Jauge circulaire (batterie). Centre vierge, l'appelant écrit dedans.
 fn gauge(ui: &mut Ui, diameter: f32, fraction: Option<f32>, color: Color32) -> egui::Rect {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
@@ -1808,10 +1889,15 @@ impl eframe::App for App {
         self.drain_events();
         self.poll_update(&ctx);
         if let Some(t) = &self.toast {
-            if t.at.elapsed() > TOAST_DURATION {
+            // Un seul réveil programmé pour la fin de l'affichage (puis ~30 images/s pendant le
+            // court fondu de sortie, 0,5 s), au lieu de redessiner 4 fois par seconde pendant 4 s.
+            let elapsed = t.at.elapsed();
+            if elapsed > TOAST_DURATION {
                 self.toast = None;
+            } else if elapsed >= TOAST_DURATION - TOAST_FADE {
+                ctx.request_repaint_after(Duration::from_millis(33));
             } else {
-                ctx.request_repaint_after(Duration::from_millis(250));
+                ctx.request_repaint_after(TOAST_DURATION - TOAST_FADE - elapsed);
             }
         }
         self.sidebar(ui);
@@ -2071,25 +2157,35 @@ impl App {
                 ui.add_space(4.0);
 
                 let mut clicked: Option<u16> = None;
-                // Appareils du registre : les deux produits détaillés, puis tout autre produit Razer détecté.
-                for def in crate::devices::all() {
-                    let connected = self.present.contains(&def.pid);
-                    let subtitle = match def.kind {
-                        DeviceKind::Mouse => format!("Souris · {:04X}", def.pid),
-                        DeviceKind::Keyboard => format!("Clavier · {:04X}", def.pid),
-                        DeviceKind::Other => format!("Produit Razer · {:04X}", def.pid),
-                    };
-                    if device_row(ui, def.name, &subtitle, connected, self.selected == def.pid).clicked() {
-                        clicked = Some(def.pid);
+                if self.present.is_empty() {
+                    // Aucun appareil Razer branché : on ne montre ni la souris ni le clavier de
+                    // l'installation d'origine, seulement la recherche de connexion (pour tout le
+                    // monde, y compris quelqu'un qui n'a aucun matériel Razer).
+                    if device_row(ui, "Recherche de connexion", "En attente d'un appareil", true, self.welcome).clicked() {
+                        clicked = Some(WELCOME_ID);
                     }
                     ui.add_space(6.0);
+                } else {
+                    // Appareils du registre : les deux produits détaillés, puis tout autre produit Razer détecté.
+                    for def in crate::devices::all() {
+                        let connected = self.present.contains(&def.pid);
+                        let subtitle = match def.kind {
+                            DeviceKind::Mouse => format!("Souris · {:04X}", def.pid),
+                            DeviceKind::Keyboard => format!("Clavier · {:04X}", def.pid),
+                            DeviceKind::Other => format!("Produit Razer · {:04X}", def.pid),
+                        };
+                        if device_row(ui, def.name, &subtitle, connected, !self.welcome && self.selected == def.pid).clicked() {
+                            clicked = Some(def.pid);
+                        }
+                        ui.add_space(6.0);
+                    }
                 }
                 ui.add_space(8.0);
                 section_label(ui, "OUTILS");
                 ui.add_space(4.0);
                 // Pseudo-appareil « Casque & micro » : volume / sourdine de Windows.
                 let audio_ok = matches!(&self.audio, Some(a) if matches!(&a.output, Some(Ok(_))));
-                if device_row(ui, "Casque & micro", "Audio Windows · volume", audio_ok, self.selected == HEADSET_ID).clicked() {
+                if device_row(ui, "Casque & micro", "Audio Windows · volume", audio_ok, !self.welcome && self.selected == HEADSET_ID).clicked() {
                     clicked = Some(HEADSET_ID);
                 }
                 ui.add_space(6.0);
@@ -2100,15 +2196,15 @@ impl App {
                     format!("{} enregistrée(s) · raccourcis", self.macros.len())
                 };
                 let macros_on = self.macro_recording || !self.macros.is_empty();
-                if device_row(ui, "Macros", &macros_sub, macros_on, self.selected == MACROS_ID).clicked() {
+                if device_row(ui, "Macros", &macros_sub, macros_on, !self.welcome && self.selected == MACROS_ID).clicked() {
                     clicked = Some(MACROS_ID);
                 }
                 if let Some(pid) = clicked {
-                    self.selected = pid;
-                    // La carte « Profils » affiche les profils enregistrés sur disque pour cet appareil.
-                    self.profile_names = if pid == HEADSET_ID || pid == MACROS_ID { Vec::new() } else { profiles::list(pid) };
-                    self.confirm_delete = None;
-                    self.confirm_macro_delete = None;
+                    if pid == WELCOME_ID {
+                        self.welcome = true;
+                    } else {
+                        self.open_page(pid);
+                    }
                 }
 
                 // Pied de sidebar, collé en bas.
@@ -2135,13 +2231,18 @@ impl App {
             .show(root, |ui| {
                 let pid = self.selected;
                 // Le niveau du micro n'est lu en continu que lorsque la vue « Casque & micro » est affichée.
-                let watch_mic = pid == HEADSET_ID;
+                let watch_mic = !self.welcome && pid == HEADSET_ID;
                 if watch_mic != self.mic_watch {
                     self.mic_watch = watch_mic;
                     if !watch_mic {
                         self.mic_level = 0.0;
                     }
                     self.send(Command::WatchMic { on: watch_mic });
+                }
+                // Aucun appareil Razer détecté : rien de l'installation d'origine, seulement la recherche.
+                if self.welcome {
+                    self.welcome_panel(ui);
+                    return;
                 }
                 if pid == HEADSET_ID {
                     self.headset_panel(ui);
@@ -2207,6 +2308,83 @@ impl App {
             });
     }
 
+    // -- Écran de recherche de connexion (aucun appareil Razer détecté) --
+    fn welcome_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Recherche de connexion").size(22.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            pill(ui, "RECHERCHE EN COURS", ACCENT, ACCENT_DARK, ACCENT_BORDER);
+        });
+        ui.add_space(14.0);
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Carte principale : anneau animé, message, bouton de recherche immédiate.
+            card(ui, |ui| {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    search_ring(ui);
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("Aucun périphérique Razer détecté").size(18.0).strong().color(TEXT));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Branchez votre clavier ou votre souris Razer, puis rallumez-le. La recherche est automatique : \
+                             l'appareil s'affichera ici et s'ouvrira tout seul dès qu'il sera reconnu.",
+                        )
+                        .size(13.5)
+                        .color(TEXT_SOFT),
+                    );
+                    ui.add_space(16.0);
+                    if action_button(ui, "Rechercher maintenant", true) {
+                        self.send(Command::Refresh);
+                    }
+                });
+                ui.add_space(16.0);
+            });
+            ui.add_space(14.0);
+            // Guide de branchement en trois étapes.
+            card(ui, |ui| {
+                section_label(ui, "COMMENT BRANCHER VOTRE APPAREIL");
+                ui.add_space(10.0);
+                step_row(ui, "1", "Branchez", "Câble USB, ou récepteur sans fil 2,4 GHz sur un port USB de l'ordinateur.");
+                ui.add_space(10.0);
+                step_row(ui, "2", "Allumez", "Interrupteur sous la souris ou au dos du clavier. Un clavier filaire n'a rien à allumer.");
+                ui.add_space(10.0);
+                step_row(ui, "3", "Laissez faire la recherche", "L'appareil est reconnu en quelques secondes. Sinon, cliquez sur « Rechercher maintenant ».");
+            });
+            ui.add_space(14.0);
+            // Compatibilité, pour savoir à quoi s'attendre avec un autre matériel.
+            card(ui, |ui| {
+                section_label(ui, "QUELS APPAREILS SONT PRIS EN CHARGE ?");
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Contrôle complet (éclairage, DPI, batterie, boutons…) : Razer Basilisk V3 X HyperSpeed et Razer Huntsman Mini.",
+                    )
+                    .size(13.0)
+                    .color(TEXT_SOFT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Autres produits Razer (claviers, souris, casques…) : reconnus automatiquement, avec les réglages génériques disponibles.",
+                    )
+                    .size(13.0)
+                    .color(TEXT_SOFT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Pas de matériel Razer ? « Casque & micro » et « Macros », dans la colonne de gauche, fonctionnent avec n'importe quel PC.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
+                );
+            });
+        });
+        // Anneau animé : la fenêtre se redessine à ~20 images/s tant que cet écran est affiché.
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+
     fn disconnected_card(&mut self, ui: &mut Ui, def: &DeviceDef) {
         card(ui, |ui| {
             ui.add_space(18.0);
@@ -2250,6 +2428,8 @@ impl App {
         self.hypershift_card(ui, state);
         ui.add_space(10.0);
         self.side_buttons_card(ui, state);
+        ui.add_space(10.0);
+        self.long_press_card(ui);
         ui.add_space(10.0);
         self.profiles_card(ui, def);
     }
@@ -2513,6 +2693,120 @@ impl App {
         });
     }
 
+    /// Carte « APPUI LONG · RACCOURCIS » : quand un bouton de la souris reste enfoncé au-delà
+    /// d'un seuil, un raccourci se déclenche (piste suivante, lecture/pause, macro…) ; un appui
+    /// court garde l'action normale du bouton (précédent, suivant, clic molette). L'appui long
+    /// est géré par logiciel (crochet souris) : il fonctionne tant que Razer-Rust est ouvert.
+    fn long_press_card(&mut self, ui: &mut Ui) {
+        let cfg = self.mouse_hold.clone();
+        let macros = self.macros.clone();
+        let mut threshold = cfg.threshold_ms;
+        let mut threshold_changed = false;
+        let mut send_threshold = false;
+        // (bouton, nouveau raccourci ; None = appui normal) à envoyer au worker.
+        let mut changes: Vec<(u8, Option<HoldAction>)> = Vec::new();
+        card(ui, |ui| {
+            section_label(ui, "APPUI LONG · RACCOURCIS");
+            ui.label(
+                RichText::new("Quand un bouton reste enfoncé plus longtemps que le seuil, il déclenche le raccourci choisi (par exemple rester appuyé sur le bouton 5 pour passer la piste suivante). Un appui court garde l'action normale du bouton (précédent, suivant, clic molette).")
+                    .size(12.5)
+                    .color(TEXT_SOFT),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Durée d'appui qui déclenche (ms)").size(12.0).color(TEXT_SOFT));
+                ui.add_space(8.0);
+                let r = ui.add(
+                    egui::DragValue::new(&mut threshold)
+                        .range(mousehold::MIN_THRESHOLD_MS..=mousehold::MAX_THRESHOLD_MS)
+                        .speed(10),
+                );
+                // Pendant un glissé, la valeur s'affiche tout de suite mais n'est envoyée au worker
+                // qu'au relâchement (une seule écriture au lieu d'une par pas de glissé).
+                if r.changed() {
+                    threshold_changed = true;
+                    if !r.dragged() {
+                        send_threshold = true;
+                    }
+                }
+                if r.drag_stopped() {
+                    send_threshold = true;
+                }
+            });
+            ui.add_space(8.0);
+            for button in mousehold::HOLD_BUTTONS {
+                let current = cfg.get(button).cloned();
+                let selected = match &current {
+                    None => "Aucun (appui normal)".to_string(),
+                    Some(a) => a.label(),
+                };
+                ui.horizontal(|ui| {
+                    let avail = ui.available_width();
+                    let label_w = if avail < 420.0 { 150.0 } else { 190.0 };
+                    let combo_w = (avail - label_w - 10.0).clamp(150.0, 260.0);
+                    ui.add_sized(
+                        [label_w, 24.0],
+                        egui::Label::new(RichText::new(mousehold::button_label(button)).size(12.5).color(TEXT_SOFT)).truncate(),
+                    );
+                    egui::ComboBox::from_id_salt(("hold_action", button))
+                        .width(combo_w)
+                        .selected_text(RichText::new(selected).size(12.5))
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(current.is_none(), "Aucun (appui normal)").clicked() && current.is_some() {
+                                changes.push((button, None));
+                            }
+                            for action in mousehold::MEDIA_ACTIONS {
+                                let sel = current.as_ref() == Some(&action);
+                                if ui.selectable_label(sel, action.label()).clicked() && !sel {
+                                    changes.push((button, Some(action)));
+                                }
+                            }
+                            if !macros.is_empty() {
+                                ui.separator();
+                                ui.label(RichText::new("Macros enregistrées").size(11.0).color(MUTED));
+                                for m in &macros {
+                                    let action = HoldAction::Macro(m.name.clone());
+                                    let sel = current.as_ref() == Some(&action);
+                                    if ui.selectable_label(sel, action.label()).clicked() && !sel {
+                                        changes.push((button, Some(action)));
+                                    }
+                                }
+                            }
+                            // Raccourci vers une macro supprimée depuis : il reste visible pour le
+                            // constater, et peut être remplacé ou retiré ici.
+                            if let Some(HoldAction::Macro(name)) = &current {
+                                if !macros.iter().any(|m| m.name == *name) {
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(format!("Macro « {name} » : supprimée depuis, ce raccourci ne fait plus rien"))
+                                            .size(11.0)
+                                            .color(WARN),
+                                    );
+                                }
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Exécutés par Razer-Rust (crochet souris) : les raccourcis fonctionnent tant que Razer-Rust est ouvert, gardés d'une session à l'autre. Les raccourcis multimédia agissent sur le lecteur actif de Windows (musique, vidéo, navigateur) ; « Macro » rejoue une macro enregistrée dans Macros.")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+        });
+        if threshold_changed {
+            self.mouse_hold.threshold_ms = threshold;
+        }
+        if send_threshold || !changes.is_empty() {
+            for (button, action) in &changes {
+                self.mouse_hold.set(*button, action.clone());
+            }
+            self.mouse_hold = self.mouse_hold.clone().sanitized();
+            self.send(Command::SetMouseHold { threshold_ms: self.mouse_hold.threshold_ms, bindings: changes });
+        }
+    }
+
     /// Carte « BATTERIE ». Renvoie la hauteur naturelle de son contenu pour l'aligner sur la carte voisine.
     fn battery_card(&mut self, ui: &mut Ui, state: &DeviceState, min_h: f32) -> f32 {
         card_h(ui, min_h, |ui| {
@@ -2618,36 +2912,39 @@ impl App {
             if let Some(p) = &state.piles {
                 if !edit.pile_init {
                     edit.pile_cap = p.capacity_mah;
-                    edit.pile_auto = p.autonomy_h;
                     edit.pile_init = true;
                 }
                 let mut send_cfg = false;
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Capacité des piles (mAh)").size(11.0).color(MUTED));
-                        let r = ui.add(
-                            egui::DragValue::new(&mut edit.pile_cap)
-                                .range(piles::MIN_CAPACITY_MAH..=piles::MAX_CAPACITY_MAH)
-                                .speed(25),
-                        );
-                        if r.changed() {
-                            send_cfg = true;
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Autonomie d'une charge (h)").size(11.0).color(MUTED));
-                        let r = ui.add(
-                            egui::DragValue::new(&mut edit.pile_auto)
-                                .range(piles::MIN_AUTONOMY_H..=piles::MAX_AUTONOMY_H)
-                                .speed(1.0)
-                                .fixed_decimals(0),
-                        );
-                        if r.changed() {
-                            send_cfg = true;
-                        }
-                    });
+                    ui.label(RichText::new("Capacité des piles (mAh)").size(11.0).color(MUTED));
+                    let r = ui.add(
+                        egui::DragValue::new(&mut edit.pile_cap)
+                            .range(piles::MIN_CAPACITY_MAH..=piles::MAX_CAPACITY_MAH)
+                            .speed(25),
+                    );
+                    if r.changed() {
+                        send_cfg = true;
+                    }
                 });
+                ui.add_space(6.0);
+                // L'autonomie d'une charge n'est pas saisie : elle est calculée à partir de la capacité
+                // (loi linéaire, consommation moyenne supposée constante ≈ 4,4 mA, 2000 mAh ≈ 450 h).
+                let auto_h = p.autonomy_h();
+                ui.label(
+                    RichText::new(format!("Autonomie estimée : ≈ {:.0} h", auto_h.round()))
+                        .size(12.5)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Calculée d'après la capacité ({} mAh), avec une consommation moyenne supposée d'environ {:.1} mA (2000 mAh ≈ 450 h sur cette souris).",
+                        p.capacity_mah,
+                        piles::AVG_CURRENT_MA
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
+                );
                 ui.add_space(8.0);
                 let est = p.estimate();
                 let ec = if est >= 40.0 {
@@ -2697,13 +2994,13 @@ impl App {
                     self.send(Command::PileChanged { pid });
                 }
                 if send_cfg {
-                    self.send(Command::PileConfig { pid, capacity_mah: edit.pile_cap, autonomy_h: edit.pile_auto });
+                    self.send(Command::PileConfig { pid, capacity_mah: edit.pile_cap });
                 }
             }
             self.edits.insert(pid, edit);
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Estimation calculée à partir du temps où la souris est connectée et Razer-Rust ouvert (il ne compte pas quand l'application est fermée) et de l'autonomie indiquée : c'est une estimation, pas la jauge de la souris.")
+                RichText::new("Estimation calculée à partir du temps où la souris est connectée et Razer-Rust ouvert (il ne compte pas quand l'application est fermée) et de l'autonomie déduite de la capacité : c'est une estimation, pas la jauge de la souris. En vrai, baisser le taux de sondage ou l'éclairage augmente l'autonomie.")
                     .size(11.0)
                     .color(MUTED),
             );        })
@@ -4600,8 +4897,9 @@ impl App {
     fn toast_layer(&mut self, ctx: &egui::Context) {
         let Some(toast) = &self.toast else { return };
         let elapsed = toast.at.elapsed();
-        let alpha = if elapsed > Duration::from_millis(3500) {
-            (1.0 - (elapsed - Duration::from_millis(3500)).as_secs_f32() / 0.5).clamp(0.0, 1.0)
+        let fade_from = TOAST_DURATION - TOAST_FADE;
+        let alpha = if elapsed > fade_from {
+            (1.0 - (elapsed - fade_from).as_secs_f32() / TOAST_FADE.as_secs_f32()).clamp(0.0, 1.0)
         } else {
             1.0
         };

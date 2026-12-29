@@ -10,6 +10,7 @@ use crate::audio::{self, AudioState};
 use crate::devices::{self, by_pid, DeviceDef, DeviceKind};
 use crate::hid::enumerate_hid;
 use crate::macros::{self, Macro, MacroEvent};
+use crate::mousehold::{self, HoldAction, HoldCfg};
 use crate::piles::{self, PileBook, PileCfg};
 use crate::profiles::{self, Profile};
 use crate::razer::{ButtonMap, DpiStage, Effect, RazerDevice};
@@ -67,10 +68,13 @@ pub enum Command {
     /// la touche de position i (i = nombre de touches actuelles : en ajouter une nouvelle) et la
     /// renvoie par l'événement SnapKey ; None annule l'attente.
     SnapTapCapture { index: Option<usize> },
-    /// Calculateur de piles : capacité (mAh) et autonomie d'une charge complète (heures).
-    PileConfig { pid: u16, capacity_mah: u32, autonomy_h: f32 },
+    /// Calculateur de piles : capacité des piles (mAh) ; l'autonomie d'une charge en est déduite.
+    PileConfig { pid: u16, capacity_mah: u32 },
     /// « J'ai changé les piles » : remet le compteur d'utilisation à zéro.
     PileChanged { pid: u16 },
+    /// Souris : raccourcis sur appui long. Seuil en millisecondes et, pour chaque bouton
+    /// (3, 4 ou 5), le nouveau raccourci (None = appui normal, aucun raccourci).
+    SetMouseHold { threshold_ms: u16, bindings: Vec<(u8, Option<HoldAction>)> },
     /// Enregistre les profils RGB par jeu et le réglage du changement automatique.
     SaveRgbProfiles { auto: bool, profiles: Vec<RgbProfile> },
     /// Applique tout de suite un profil RGB par jeu sur le clavier (même sans jeu au premier plan).
@@ -135,17 +139,19 @@ pub struct UiSync {
     pub snap_on: bool,
     pub snap_scans: Vec<u16>,
     pub snap_capture: Option<usize>,
+    /// Souris : réglages de l'appui long (seuil et raccourci de chaque bouton).
+    pub mouse_hold: HoldCfg,
 }
 
 /// Bouton de souris : son action sur la couche normale et sur la couche HyperShift.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ButtonSlot {
     pub id: u8,
     pub normal: ButtonMap,
     pub hyper: ButtonMap,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeviceState {
     pub pid: u16,
     /// Définition de l'appareil (produit connu ou produit générique détecté).
@@ -341,6 +347,13 @@ struct Worker {
     /// Dernier profil de jeu correspondant au premier plan (pour détecter un changement de jeu).
     rgb_target: Option<String>,
     last_game: Instant,
+    /// Appui long sur les boutons de la souris : réglages et file des raccourcis déclenchés.
+    hold: HoldCfg,
+    hold_rx: Option<Receiver<(u8, HoldAction)>>,
+    /// Dernier état audio et dernière liste de présence *envoyés* à l'interface : on ne réveille la
+    /// fenêtre que si quelque chose change vraiment (volume, périphérique branché…), pas à chaque sondage.
+    audio_shown: Option<AudioState>,
+    shown_present: Option<Vec<u16>>,
 }
 
 impl Worker {
@@ -641,7 +654,12 @@ impl Worker {
         for pid in gone {
             self.handles.remove(&pid);
         }
-        self.emit(Event::Presence(present.clone()));
+        // N'émettre que ce qui a changé : au repos (souris endormie, rien de neuf), la fenêtre n'est
+        // pas réveillée toutes les 8 secondes pour redessiner exactement le même écran.
+        if self.shown_present.as_ref() != Some(&present) {
+            self.shown_present = Some(present.clone());
+            self.emit(Event::Presence(present.clone()));
+        }
         for def in devices::all() {
             let connected = present.contains(&def.pid);
             if !connected && !self.states.contains_key(&def.pid) {
@@ -649,8 +667,11 @@ impl Worker {
                 continue;
             }
             let state = self.read_device(def.pid, connected);
+            let unchanged = self.states.get(&def.pid) == Some(&state);
             self.states.insert(def.pid, state.clone());
-            self.emit(Event::Snapshot(state));
+            if !unchanged {
+                self.emit(Event::Snapshot(state));
+            }
         }
         // On repart en sondage rapide de l'étage DPI.
         self.watch_interval = DPI_WATCH;
@@ -824,16 +845,42 @@ impl Worker {
                     reactive::set_snap_tap(self.snap_on, &self.snap_scans);
                 }
             },
-            Command::PileConfig { pid, capacity_mah, autonomy_h } => {
+            Command::PileConfig { pid, capacity_mah } => {
+                // L'autonomie d'une charge est déduite de la capacité (piles::autonomy_hours) :
+                // changer la capacité recalcule donc aussitôt le niveau restant estimé.
                 let entry = self.piles.get_mut(pid);
                 entry.capacity_mah = capacity_mah.clamp(piles::MIN_CAPACITY_MAH, piles::MAX_CAPACITY_MAH);
-                entry.autonomy_h = if autonomy_h.is_finite() {
-                    autonomy_h.clamp(piles::MIN_AUTONOMY_H, piles::MAX_AUTONOMY_H)
-                } else {
-                    piles::DEFAULT_AUTONOMY_H
-                };
                 let _ = self.piles.save();
                 self.push_piles(pid);
+            }
+            Command::SetMouseHold { threshold_ms, bindings } => {
+                let bindings_changed = !bindings.is_empty();
+                let mut cfg = self.hold.clone();
+                cfg.threshold_ms = threshold_ms;
+                for (button, action) in bindings {
+                    cfg.set(button, action);
+                }
+                let cfg = cfg.sanitized();
+                // Rien n'a changé (valeur revenue au même réglage…) : ni écriture ni toast.
+                if cfg == self.hold {
+                    return;
+                }
+                let has_bindings = cfg.has_bindings();
+                if has_bindings && !self.wait_mouse_hook() {
+                    self.toast(false, "Le crochet souris n'a pas pu être installé : l'appui long ne peut pas fonctionner".to_string());
+                    return;
+                }
+                match mousehold::save(&cfg) {
+                    Ok(()) => {
+                        self.apply_mouse_hold(cfg);
+                        // Toast seulement quand un raccourci change : pendant le glissé du seuil, la
+                        // valeur s'affiche déjà dans le champ et un toast à chaque pas serait du bruit.
+                        if bindings_changed {
+                            self.toast(true, if has_bindings { "Appui long enregistré".to_string() } else { "Appui long désactivé".to_string() });
+                        }
+                    }
+                    Err(e) => self.toast(false, format!("Appui long non enregistré : {e}")),
+                }
             }
             Command::PileChanged { pid } => {
                 let entry = self.piles.get_mut(pid);
@@ -947,6 +994,7 @@ impl Worker {
                     snap_on: self.snap_on,
                     snap_scans: self.snap_scans.clone(),
                     snap_capture: self.snap_capture,
+                    mouse_hold: self.hold.clone(),
                 };
                 self.emit(Event::UiSync(sync));
                 // La liste des macros et l'enregistrement en cours ne dépendent pas non plus d'un appareil.
@@ -1181,6 +1229,12 @@ impl Worker {
             input: Some(audio::read(audio::INPUT)),
             outputs: audio::list_outputs(),
         };
+        // Rien n'a bougé depuis le dernier envoi (cas courant au repos) : inutile de réveiller
+        // l'interface et de la redessiner pour rien.
+        if self.audio_shown.as_ref() == Some(&state) {
+            return;
+        }
+        self.audio_shown = Some(state.clone());
         self.emit(Event::Audio(state));
     }
 
@@ -1236,6 +1290,55 @@ impl Worker {
                 None => break,
             };
             self.on_key_event(ev);
+        }
+    }
+
+    // ---- Appui long sur les boutons de la souris ----
+
+    /// Applique les réglages d'appui long au crochet souris et les garde pour l'interface.
+    fn apply_mouse_hold(&mut self, cfg: HoldCfg) {
+        reactive::set_mouse_hold(cfg.threshold_ms, &cfg.pairs());
+        self.hold = cfg;
+    }
+
+    /// S'assure que le crochet souris est installé (il l'est dès le démarrage du worker).
+    fn wait_mouse_hook(&mut self) -> bool {
+        reactive::start_hook();
+        if self.hold_rx.is_none() {
+            self.hold_rx = reactive::take_hold_receiver();
+        }
+        for _ in 0..40 {
+            if reactive::mouse_hook_installed() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        reactive::mouse_hook_installed()
+    }
+
+    /// Traite les raccourcis d'appui long déclenchés par le crochet souris.
+    fn drain_hold(&mut self) {
+        let mut events: Vec<(u8, HoldAction)> = Vec::new();
+        if let Some(rx) = &self.hold_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for (button, action) in events {
+            self.exec_hold(button, action);
+        }
+    }
+
+    /// Exécute le raccourci d'un appui long : touche multimédia simulée, ou lecture d'une macro.
+    fn exec_hold(&mut self, button: u8, action: HoldAction) {
+        if let Some(vk) = action.media_vk() {
+            reactive::inject_vk(vk);
+            self.toast(true, format!("Appui long sur le bouton {button} : {}", action.label()));
+        } else if let Some(name) = action.macro_name() {
+            match self.macros.iter().find(|m| m.name == name).cloned() {
+                Some(m) => self.start_play(&m),
+                None => self.toast(false, format!("Appui long (bouton {button}) : la macro « {name} » n'existe plus")),
+            }
         }
     }
 
@@ -1479,7 +1582,14 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                 rgb_muted: false,
                 rgb_target: None,
                 last_game: Instant::now(),
+                hold: mousehold::load(),
+                hold_rx: reactive::take_hold_receiver(),
+                audio_shown: None,
+                shown_present: None,
             };
+            // Les raccourcis d'appui long enregistrés sont actifs dès le démarrage (même sans fenêtre).
+            let hold_cfg = worker.hold.clone();
+            worker.apply_mouse_hold(hold_cfg);
             worker.emit(Event::Macros(worker.macros.clone()));
             worker.poll_audio();
             worker.refresh();
@@ -1531,6 +1641,7 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                 }
                 // Les appuis arrivés pendant le traitement d'une commande sont traités tout de suite.
                 worker.drain_hook();
+                worker.drain_hold();
                 if let Some(active) = &worker.reactive {
                     if active.last_tick.elapsed() >= FRAME_INTERVAL {
                         worker.tick_reactive();

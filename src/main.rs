@@ -11,6 +11,7 @@ mod devices;
 mod hid;
 mod layout;
 mod macros;
+mod mousehold;
 mod piles;
 mod profiles;
 mod razer;

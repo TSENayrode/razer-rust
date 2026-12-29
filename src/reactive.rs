@@ -14,10 +14,17 @@
 //! Les touches sont repérées par leur CODE SCAN physique (set 1), pas par leur code virtuel :
 //! le rendu est donc identique sur tous les claviers du monde (AZERTY, QWERTY, QWERTZ…).
 //! Le rendu est envoyé au clavier uniquement quand l'image change (aucune écriture au repos).
+//!
+//! Un crochet souris bas niveau (WH_MOUSE_LL), installé sur le même thread, gère l'appui long
+//! des boutons de la souris (voir `mousehold.rs`) : un bouton maintenu au-delà du seuil
+//! déclenche un raccourci (piste suivante, macro…) au lieu de son action normale ; un appui
+//! court rejoue exactement le clic habituel.
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::mousehold::HoldAction;
 
 pub const ROWS: usize = 5;
 pub const COLS: usize = 15;
@@ -242,11 +249,15 @@ impl SnapState {
 
 static KEY_TX: OnceLock<Mutex<Sender<KeyEvent>>> = OnceLock::new();
 static KEY_RX: Mutex<Option<Receiver<KeyEvent>>> = Mutex::new(None);
+/// File des raccourcis d'appui long (bouton de souris, raccourci retenu), remplie par le crochet souris.
+static HOLD_TX: OnceLock<Mutex<Sender<(u8, HoldAction)>>> = OnceLock::new();
+static HOLD_RX: Mutex<Option<Receiver<(u8, HoldAction)>>> = Mutex::new(None);
 static HOOK_STARTED: OnceLock<()> = OnceLock::new();
 
 #[cfg(windows)]
 mod hook {
-    use super::{KEY_RX, KEY_TX, KeyEvent, SNAP_MAX, SnapAction, SnapState};
+    use super::{HOLD_RX, HOLD_TX, KEY_RX, KEY_TX, KeyEvent, SNAP_MAX, SnapAction, SnapState};
+    use crate::mousehold::{HoldAction, MAX_THRESHOLD_MS, MIN_THRESHOLD_MS};
     use crate::macros::HOTKEYS;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -276,14 +287,18 @@ mod hook {
     /// Marque des événements injectés par l'application (en plus du drapeau « injected » de Windows).
     const INJECT_MAGIC: usize = 0x5252_5354;
 
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, SendInput,
+        INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
-        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+        WM_XBUTTONUP,
     };
 
     /// Fabrique et injecte un événement clavier (code scan uniquement, comme un vrai clavier).
@@ -307,6 +322,264 @@ mod hook {
         unsafe {
             SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
         }
+    }
+
+    /// Simule une touche virtuelle multimédia (piste suivante, lecture/pause, volume…) :
+    /// appui puis relâchement, comme un vrai clavier multimédia.
+    pub fn inject_vk(vk: u16) {
+        let mut inputs: [INPUT; 2] = unsafe { std::mem::zeroed() };
+        for (i, down) in [true, false].into_iter().enumerate() {
+            inputs[i].r#type = INPUT_KEYBOARD;
+            inputs[i].Anonymous.ki = KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYEVENTF_EXTENDEDKEY | if down { 0 } else { KEYEVENTF_KEYUP },
+                time: 0,
+                dwExtraInfo: INJECT_MAGIC,
+            };
+        }
+        unsafe {
+            SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    // ---- Appui long sur les boutons de la souris (crochet souris bas niveau) ----
+    // Le bouton surveillé est retenu (avalé) dès son appui : l'application active ne le voit pas.
+    // Une minuterie démarre pour le seuil : si le bouton est toujours tenu, le raccourci part et
+    // le relâchement sera avalé lui aussi. S'il est relâché avant, un clic normal est rejoué :
+    // l'application reçoit exactement le clic habituel (bouton précédent / suivant, molette…).
+
+    /// Valeurs de XBUTTON1 / XBUTTON2 (mot fort de mouseData pour les messages X, et SendInput).
+    const XBUTTON_BACK: u32 = 0x0001;
+    const XBUTTON_FORWARD: u32 = 0x0002;
+
+    /// Vrai quand le crochet souris est bien installé auprès de Windows.
+    pub static MOUSE_HOOK_OK: AtomicBool = AtomicBool::new(false);
+
+    /// Réglage courant de l'appui long : seuil (ms) et raccourci de chaque bouton surveillé.
+    struct HoldSetup {
+        threshold_ms: u32,
+        binds: Vec<(u8, HoldAction)>,
+    }
+    static HOLD_SETUP: Mutex<HoldSetup> =
+        Mutex::new(HoldSetup { threshold_ms: crate::mousehold::DEFAULT_THRESHOLD_MS as u32, binds: Vec::new() });
+
+    /// État d'un bouton surveillé pendant un appui : appui retenu (avalé), heure d'appui, et
+    /// raccourci déjà déclenché (vrai dès que le seuil est atteint).
+    #[derive(Clone, Copy)]
+    struct HoldSlot {
+        down: bool,
+        fired: bool,
+        pressed_at: Option<Instant>,
+    }
+    const NO_SLOT: HoldSlot = HoldSlot { down: false, fired: false, pressed_at: None };
+    /// Un emplacement par bouton surveillé : [0] = 3 (clic molette), [1] = 4 (pouce arrière), [2] = 5 (pouce avant).
+    static HOLD_SLOTS: Mutex<[HoldSlot; 3]> = Mutex::new([NO_SLOT; 3]);
+
+    /// Emplacement d'un bouton surveillé (None pour tout autre bouton).
+    fn hold_slot(button: u8) -> Option<usize> {
+        match button {
+            3 => Some(0),
+            4 => Some(1),
+            5 => Some(2),
+            _ => None,
+        }
+    }
+
+    fn slot_button(slot: usize) -> u8 {
+        [3u8, 4, 5][slot]
+    }
+
+    /// Identifiant de minuterie Windows d'un emplacement (1 à 3 ; 0 est réservé).
+    fn timer_id(slot: usize) -> usize {
+        slot + 1
+    }
+
+    // Règle d'or : les verrous HOLD_SETUP et HOLD_SLOTS ne sont jamais tenus en même temps
+    // (le thread de fond les prend dans un autre ordre), et on n'injecte rien en tenant un verrou.
+
+    fn current_threshold() -> u32 {
+        HOLD_SETUP.lock().map(|s| s.threshold_ms).unwrap_or(crate::mousehold::DEFAULT_THRESHOLD_MS as u32)
+    }
+
+    fn is_bound(button: u8) -> bool {
+        HOLD_SETUP.lock().map(|s| s.binds.iter().any(|(b, _)| *b == button)).unwrap_or(false)
+    }
+
+    fn bound_action(button: u8) -> Option<HoldAction> {
+        HOLD_SETUP.lock().ok().and_then(|s| s.binds.iter().find(|(b, _)| *b == button).map(|(_, a)| a.clone()))
+    }
+
+    /// Envoie le raccourci au thread de fond (sans tenir aucun verrou).
+    fn fire(button: u8, action: HoldAction) {
+        if let Some(tx) = HOLD_TX.get() {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send((button, action));
+            }
+        }
+    }
+
+    /// Issue de la surveillance d'un bouton pour un événement souris.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HoldFlow {
+        /// Laisser passer l'événement à l'application.
+        Pass,
+        /// Avaler l'événement, sans autre effet.
+        Swallow,
+        /// Avaler et rejouer un clic normal (appui court).
+        Replay,
+        /// Avaler et déclencher le raccourci du bouton.
+        Fire,
+    }
+
+    /// Appui sur un bouton : s'il est surveillé et lié à un raccourci, l'appui est retenu et la
+    /// minuterie doit être armée pour le seuil renvoyé. Sinon l'événement passe normalement.
+    fn hold_on_down(button: u8, now: Instant) -> (HoldFlow, Option<u32>) {
+        let Some(slot) = hold_slot(button) else {
+            return (HoldFlow::Pass, None);
+        };
+        if !is_bound(button) {
+            return (HoldFlow::Pass, None);
+        }
+        if let Ok(mut slots) = HOLD_SLOTS.lock() {
+            slots[slot] = HoldSlot { down: true, fired: false, pressed_at: Some(now) };
+        }
+        (HoldFlow::Swallow, Some(current_threshold()))
+    }
+
+    /// Relâchement d'un bouton : appui court → clic normal à rejouer ; seuil atteint juste avant la
+    /// minuterie → raccourci à déclencher maintenant ; raccourci déjà parti → simple relâchement
+    /// avalé. Un relâchement sans appui retenu (bouton non lié, ou réglage changé entre-temps)
+    /// passe tel quel.
+    fn hold_on_up(button: u8, now: Instant) -> HoldFlow {
+        let Some(slot) = hold_slot(button) else {
+            return HoldFlow::Pass;
+        };
+        let threshold = current_threshold();
+        let mut flow = HoldFlow::Pass;
+        if let Ok(mut slots) = HOLD_SLOTS.lock() {
+            let s = &mut slots[slot];
+            if s.down {
+                flow = if s.fired {
+                    HoldFlow::Swallow
+                } else {
+                    let elapsed =
+                        s.pressed_at.map(|t| now.saturating_duration_since(t).as_millis() as u32).unwrap_or(u32::MAX);
+                    if elapsed >= threshold {
+                        HoldFlow::Fire
+                    } else {
+                        HoldFlow::Replay
+                    }
+                };
+                s.fired = true;
+                s.down = false;
+            }
+        }
+        flow
+    }
+
+    /// Minuterie arrivée à échéance : le seuil est atteint ; si le bouton est toujours tenu et que
+    /// le raccourci n'est pas déjà parti, il faut le déclencher (une seule fois par appui).
+    fn hold_on_timer(slot: usize) -> HoldFlow {
+        if let Ok(mut slots) = HOLD_SLOTS.lock() {
+            let s = &mut slots[slot];
+            if s.down && !s.fired {
+                s.fired = true;
+                return HoldFlow::Fire;
+            }
+        }
+        HoldFlow::Pass
+    }
+
+    /// Minuterie de l'appui long : appelée sur le thread du crochet quand le seuil est atteint.
+    unsafe extern "system" fn hold_timer_proc(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
+        if (1..=3).contains(&id) {
+            let slot = id - 1;
+            unsafe { KillTimer(ptr::null_mut(), timer_id(slot)) };
+            if hold_on_timer(slot) == HoldFlow::Fire {
+                let button = slot_button(slot);
+                if let Some(action) = bound_action(button) {
+                    fire(button, action);
+                }
+            }
+        }
+    }
+
+    /// Rejoue un clic normal (appui puis relâchement) pour un bouton dont l'appui a été retenu.
+    fn replay_click(button: u8) {
+        for down in [true, false] {
+            let mut input: INPUT = unsafe { std::mem::zeroed() };
+            input.r#type = INPUT_MOUSE;
+            let xtra: u32 = if button == 4 { XBUTTON_BACK } else { XBUTTON_FORWARD };
+            let (flags, data): (u32, u32) = match (button, down) {
+                (3, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                (3, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+                (_, true) => (MOUSEEVENTF_XDOWN, xtra),
+                (_, false) => (MOUSEEVENTF_XUP, xtra),
+            };
+            input.Anonymous.mi =
+                MOUSEINPUT { dx: 0, dy: 0, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: INJECT_MAGIC };
+            unsafe {
+                SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
+
+    /// Crochet souris : retient l'appui d'un bouton surveillé, déclenche le raccourci au seuil,
+    /// ou rejoue un clic normal si le bouton est relâché avant.
+    unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 {
+            let msg = wparam as u32;
+            let down = match msg {
+                WM_XBUTTONDOWN | WM_MBUTTONDOWN => Some(true),
+                WM_XBUTTONUP | WM_MBUTTONUP => Some(false),
+                _ => None,
+            };
+            if let Some(down) = down {
+                let ms = unsafe { *(lparam as *const MSLLHOOKSTRUCT) };
+                // Clics rejoués par l'application elle-même : laissés passer tels quels.
+                if (ms.flags & LLMHF_INJECTED) == 0 {
+                    let button = if msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP {
+                        3
+                    } else if ((ms.mouseData >> 16) as u32) == XBUTTON_BACK {
+                        4
+                    } else {
+                        5
+                    };
+                    // Appui retenu : l'application ne le voit pas tant qu'on ne sait pas s'il s'agit
+                    // d'un appui court (rejoué au relâchement) ou long (raccourci), ou si le bouton
+                    // n'est pas lié à un raccourci (il passe alors normalement).
+                    let flow = if down {
+                        let (flow, wait) = hold_on_down(button, Instant::now());
+                        if let (HoldFlow::Swallow, Some(ms), Some(slot)) = (flow, wait, hold_slot(button)) {
+                            unsafe { SetTimer(ptr::null_mut(), timer_id(slot), ms, Some(hold_timer_proc)) };
+                        }
+                        flow
+                    } else {
+                        let flow = hold_on_up(button, Instant::now());
+                        if let Some(slot) = hold_slot(button) {
+                            unsafe { KillTimer(ptr::null_mut(), timer_id(slot)) };
+                        }
+                        flow
+                    };
+                    match flow {
+                        HoldFlow::Pass => {}
+                        HoldFlow::Swallow => return 1,
+                        HoldFlow::Replay => {
+                            replay_click(button);
+                            return 1;
+                        }
+                        HoldFlow::Fire => {
+                            if let Some(action) = bound_action(button) {
+                                fire(button, action);
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
     }
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -398,14 +671,28 @@ mod hook {
 
     fn hook_thread() {
         let hook: HHOOK = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(ptr::null()), 0) };
-        if hook.is_null() {
+        // Crochet souris (appui long des boutons) : même thread, même boucle de messages, donc aussi
+        // les minuteurs du seuil. L'un peut fonctionner sans l'autre.
+        let mouse_hook: HHOOK =
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), GetModuleHandleW(ptr::null()), 0) };
+        if hook.is_null() && mouse_hook.is_null() {
             return;
         }
-        HOOK_OK.store(true, Ordering::SeqCst);
-        // Boucle de messages : Windows exige qu'elle tourne pour appeler le crochet.
+        HOOK_OK.store(!hook.is_null(), Ordering::SeqCst);
+        MOUSE_HOOK_OK.store(!mouse_hook.is_null(), Ordering::SeqCst);
+        // Boucle de messages : Windows exige qu'elle tourne pour appeler les crochets. DispatchMessageW
+        // est indispensable pour les minuteurs de l'appui long : sans lui, le rappel d'un minuteur
+        // (WM_TIMER avec fonction de rappel) n'est jamais invoqué.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
-        while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {}
-        unsafe { UnhookWindowsHookEx(hook) };
+        while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+            unsafe { DispatchMessageW(&msg) };
+        }
+        if !mouse_hook.is_null() {
+            unsafe { UnhookWindowsHookEx(mouse_hook) };
+        }
+        if !hook.is_null() {
+            unsafe { UnhookWindowsHookEx(hook) };
+        }
     }
 
     pub fn start() {
@@ -413,6 +700,11 @@ mod hook {
         let _ = KEY_TX.set(std::sync::Mutex::new(tx));
         if let Ok(mut slot) = KEY_RX.lock() {
             *slot = Some(rx);
+        }
+        let (hold_tx, hold_rx) = channel();
+        let _ = HOLD_TX.set(std::sync::Mutex::new(hold_tx));
+        if let Ok(mut slot) = HOLD_RX.lock() {
+            *slot = Some(hold_rx);
         }
         let _ = thread::Builder::new().name("razer-rust-clavier".into()).spawn(hook_thread);
     }
@@ -448,6 +740,128 @@ mod hook {
 
     pub fn set_hotkeys(mask: u8) {
         HOTKEY_MASK.store(mask, Ordering::Relaxed);
+    }
+
+    /// Applique les raccourcis d'appui long : seuil (ms) et liste (bouton, raccourci).
+    /// Tout appui en cours est oublié : il ne déclenchera rien et son relâchement passera tel quel.
+    pub fn set_mouse_hold(threshold_ms: u16, binds: &[(u8, HoldAction)]) {
+        if let Ok(mut setup) = HOLD_SETUP.lock() {
+            setup.threshold_ms = threshold_ms.clamp(MIN_THRESHOLD_MS, MAX_THRESHOLD_MS) as u32;
+            setup.binds = binds.iter().filter(|(b, _)| hold_slot(*b).is_some()).cloned().collect();
+        }
+        if let Ok(mut slots) = HOLD_SLOTS.lock() {
+            *slots = [NO_SLOT; 3];
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+
+        /// Les tests partagent les mêmes statiques (réglage + emplacements) : un seul à la fois.
+        static TESTS: StdMutex<()> = StdMutex::new(());
+
+        fn lock() -> std::sync::MutexGuard<'static, ()> {
+            TESTS.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn setup(threshold_ms: u16, binds: &[(u8, HoldAction)]) {
+            set_mouse_hold(threshold_ms, binds);
+        }
+
+        #[test]
+        fn appui_court_rejoue_un_clic_normal() {
+            let _g = lock();
+            setup(450, &[(5, HoldAction::NextTrack)]);
+            let t0 = Instant::now();
+            let (flow, wait) = hold_on_down(5, t0);
+            assert_eq!(flow, HoldFlow::Swallow);
+            assert_eq!(wait, Some(450));
+            // Relâché au bout de 200 ms : le clic habituel est rejoué.
+            assert_eq!(hold_on_up(5, t0 + Duration::from_millis(200)), HoldFlow::Replay);
+            // Un relâchement sans nouvel appui ne fait plus rien.
+            assert_eq!(hold_on_up(5, t0 + Duration::from_millis(210)), HoldFlow::Pass);
+        }
+
+        #[test]
+        fn appui_long_declenche_le_raccourci_une_seule_fois() {
+            let _g = lock();
+            setup(450, &[(4, HoldAction::PlayPause)]);
+            let t0 = Instant::now();
+            assert_eq!(hold_on_down(4, t0).0, HoldFlow::Swallow);
+            let slot = hold_slot(4).unwrap();
+            // Le seuil est atteint : la minuterie déclenche le raccourci.
+            assert_eq!(hold_on_timer(slot), HoldFlow::Fire);
+            // Une seconde échéance du même appui ne redéclenche rien.
+            assert_eq!(hold_on_timer(slot), HoldFlow::Pass);
+            // Le relâchement est avalé (aucun clic rejoué) et rien ne part une deuxième fois.
+            assert_eq!(hold_on_up(4, t0 + Duration::from_secs(2)), HoldFlow::Swallow);
+            assert_eq!(hold_on_timer(slot), HoldFlow::Pass);
+        }
+
+        #[test]
+        fn seuil_atteint_juste_avant_la_minuterie() {
+            let _g = lock();
+            setup(450, &[(3, HoldAction::Mute)]);
+            let t0 = Instant::now();
+            assert_eq!(hold_on_down(3, t0).0, HoldFlow::Swallow);
+            // 449 ms : encore un appui court, le clic normal est rejoué.
+            assert_eq!(hold_on_up(3, t0 + Duration::from_millis(449)), HoldFlow::Replay);
+            // Exactement au seuil : le raccourci part au relâchement, une seule fois.
+            let t1 = Instant::now();
+            assert_eq!(hold_on_down(3, t1).0, HoldFlow::Swallow);
+            assert_eq!(hold_on_up(3, t1 + Duration::from_millis(450)), HoldFlow::Fire);
+            assert_eq!(hold_on_timer(hold_slot(3).unwrap()), HoldFlow::Pass);
+        }
+
+        #[test]
+        fn boutons_non_lies_ou_non_surveilles_passent() {
+            let _g = lock();
+            setup(450, &[(5, HoldAction::NextTrack)]);
+            let t0 = Instant::now();
+            // Sans raccourci : jamais retenus.
+            assert_eq!(hold_on_down(3, t0), (HoldFlow::Pass, None));
+            assert_eq!(hold_on_down(4, t0), (HoldFlow::Pass, None));
+            assert_eq!(hold_on_up(3, t0 + Duration::from_millis(10)), HoldFlow::Pass);
+            // Clic gauche, droit et boutons latéraux supplémentaires : jamais surveillés.
+            assert_eq!(hold_on_down(1, t0), (HoldFlow::Pass, None));
+            assert_eq!(hold_on_down(2, t0), (HoldFlow::Pass, None));
+            assert_eq!(hold_on_down(6, t0), (HoldFlow::Pass, None));
+        }
+
+        #[test]
+        fn retirer_le_raccourci_pendant_un_appui_ne_bloque_rien() {
+            let _g = lock();
+            setup(450, &[(5, HoldAction::NextTrack)]);
+            let t0 = Instant::now();
+            assert_eq!(hold_on_down(5, t0).0, HoldFlow::Swallow);
+            let slot = hold_slot(5).unwrap();
+            // Le raccourci est retiré pendant que le bouton est tenu : l'appui en cours est oublié.
+            setup(450, &[]);
+            assert_eq!(hold_on_timer(slot), HoldFlow::Pass);
+            // Le relâchement passe tel quel (l'appui, lui, avait été avalé) : aucun raccourci.
+            assert_eq!(hold_on_up(5, t0 + Duration::from_secs(5)), HoldFlow::Pass);
+        }
+
+        #[test]
+        fn seuil_borne_et_boutons_invalides_ignores() {
+            let _g = lock();
+            setup(10, &[(5, HoldAction::Mute), (1, HoldAction::Mute), (9, HoldAction::Mute)]);
+            let t0 = Instant::now();
+            let (flow, wait) = hold_on_down(5, t0);
+            assert_eq!(flow, HoldFlow::Swallow);
+            assert_eq!(wait, Some(MIN_THRESHOLD_MS as u32));
+            assert_eq!(hold_on_up(5, t0), HoldFlow::Replay);
+            // Un bouton hors liste ne peut pas être lié, même si on l'a demandé.
+            setup(450, &[(1, HoldAction::Mute)]);
+            assert_eq!(hold_on_down(1, t0), (HoldFlow::Pass, None));
+            // Seuil trop grand : ramené au maximum.
+            setup(9999, &[(3, HoldAction::Stop)]);
+            assert_eq!(hold_on_down(3, t0).1, Some(MAX_THRESHOLD_MS as u32));
+            assert_eq!(hold_on_up(3, t0 + Duration::from_millis(MAX_THRESHOLD_MS as u64 - 1)), HoldFlow::Replay);
+        }
     }
 }
 
@@ -507,6 +921,39 @@ pub fn inject_key(scan: u16, extended: bool, down: bool) {
     hook::inject(scan, extended, down);
     #[cfg(not(windows))]
     let _ = (scan, extended, down);
+}
+
+/// Récupère le flux des raccourcis d'appui long (un seul propriétaire : le thread de fond).
+pub fn take_hold_receiver() -> Option<Receiver<(u8, HoldAction)>> {
+    HOLD_RX.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// Vrai si le crochet souris a pu être installé.
+pub fn mouse_hook_installed() -> bool {
+    #[cfg(windows)]
+    {
+        hook::MOUSE_HOOK_OK.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Applique les raccourcis d'appui long sur les boutons de la souris (seuil en ms, bouton, raccourci).
+pub fn set_mouse_hold(threshold_ms: u16, binds: &[(u8, HoldAction)]) {
+    #[cfg(windows)]
+    hook::set_mouse_hold(threshold_ms, binds);
+    #[cfg(not(windows))]
+    let _ = (threshold_ms, binds);
+}
+
+/// Simule une touche multimédia virtuelle (piste suivante, lecture/pause, volume…).
+pub fn inject_vk(vk: u16) {
+    #[cfg(windows)]
+    hook::inject_vk(vk);
+    #[cfg(not(windows))]
+    let _ = vk;
 }
 
 // ---- Session réactive ----

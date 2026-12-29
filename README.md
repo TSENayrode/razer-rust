@@ -10,7 +10,8 @@
 
 | Appareil | Réglages |
 |---|---|
-| **Razer Basilisk V3 X HyperSpeed** (souris sans fil, PID `00B9`) | Batterie et état de charge, **alerte batterie faible** (éclairage rouge clignotant, notification Windows et message dans l'application), **calculateur de piles rechargeables**, sensibilité DPI et **étages DPI** (dans l'onglet Sensibilité), taux de sondage, éclairage RGB (Fixe, Respiration, Spectre, Vague, Réactif, Éteint), boutons (couche normale et couche HyperShift), gâchette multifonction du pouce, luminosité |
+| **Razer Basilisk V3 X HyperSpeed** (souris sans fil, PID `00B9`) | Batterie et état de charge, **alerte batterie faible** (éclairage rouge clignotant, notification Windows et message dans l'application), **calculateur de piles rechargeables**, sensibilité DPI et **étages DPI** (dans l'onglet Sensibilité), taux de sondage, éclairage RGB (Fixe, Respiration, Spectre, Vague, Réactif, Éteint), boutons (couche normale et couche HyperShift), gâchette multifonction du pouce, **raccourcis sur appui long** (boutons 3, 4 et 5 : action multimédia ou macro), luminosité |
+| **Écran de recherche de connexion** | Sans aucun appareil Razer détecté, la fenêtre n'affiche ni souris ni clavier : seulement la **recherche de connexion** (brancher, allumer, laisser faire), un bouton « Rechercher maintenant » et la liste des appareils pris en charge. Dès qu'un appareil Razer est reconnu, sa page s'ouvre toute seule ; quand il n'y en a plus, la recherche revient |
 | **Razer Huntsman Mini** (clavier 60 %, PID `0257`) | Éclairage RGB (6 effets), couleur, vitesse, luminosité, **Réactif logiciel** avec aperçu en direct, **Snap Tap logiciel**, **profils RGB par jeu**, profils |
 | **Snap Tap** | Dernier appui prioritaire entre **les touches au choix** (deux par défaut : les positions physiques **A / D** du clavier, affichées Q / D en AZERTY ; jusqu'à **8 touches**) ; si une autre touche surveillée est toujours tenue quand on relâche la touche prioritaire, la plus récente **reprend la main automatiquement** |
 | **Profils RGB par jeu** | Une **couleur par touche**, peinte à la main sur un mini-clavier, affichée automatiquement sur le clavier quand le jeu associé est au premier plan ; l'effet d'éclairage choisi revient quand on le quitte |
@@ -39,9 +40,18 @@ La Basilisk V3 X HyperSpeed indique son niveau de batterie en pourcentage, mais 
 - en charge, la valeur est reprise telle quelle (elle monte vraiment) ;
 - si une lecture échoue (souris sans fil endormie), la **dernière valeur connue** reste affichée au lieu de « Lecture impossible ». La batterie est lue en dernier, une fois la souris réveillée par les autres commandes, et une lecture ratée est retentée une fois.
 
-**Calculateur de piles rechargeables** : comme la jauge de la souris est approximative avec des piles NiMH, la carte Batterie propose aussi une estimation par le temps d'utilisation. Indiquez la **capacité de vos piles** (mAh) et l'**autonomie d'une charge complète** (heures, à ajuster selon vos mesures) : Razer-Rust compte le temps où la souris est connectée et l'application ouverte, puis affiche le **pourcentage restant estimé**, le temps utilisé et le temps restant. Le bouton **« J'ai changé les piles »** remet le compteur à zéro. C'est une estimation indépendante de la jauge de la souris, pas une mesure de tension : le temps passé application fermée ou souris éteinte n'est pas compté. Les réglages et le compteur sont conservés dans `%APPDATA%\RazerRust\piles.json`.
+**Calculateur de piles rechargeables** : comme la jauge de la souris est approximative avec des piles NiMH, la carte Batterie propose aussi une estimation par le temps d'utilisation. Indiquez la **capacité de vos piles** (mAh) : Razer-Rust en déduit l'**autonomie estimée** d'une charge complète (2000 mAh ≈ 450 h sur cette souris, sur la base d'une consommation moyenne supposée d'environ 4,4 mA — l'autonomie réelle varie avec le taux de sondage et l'éclairage), puis compte le temps où la souris est connectée et l'application ouverte et affiche le **pourcentage restant estimé**, le temps utilisé et le temps restant. Le bouton **« J'ai changé les piles »** remet le compteur à zéro. C'est une estimation indépendante de la jauge de la souris, pas une mesure de tension : le temps passé application fermée ou souris éteinte n'est pas compté. Les réglages et le compteur sont conservés dans `%APPDATA%\RazerRust\piles.json`.
 
 **Alerte batterie faible** : dès que le niveau affiché passe à **20 % ou moins** (hors charge), Razer-Rust prévient de trois façons : une **notification Windows** près de l'horloge (un clic dessus rouvre la fenêtre), un **message dans l'application** (pastille rouge dans l'en-tête et encart dans la carte Batterie) et un **éclairage d'alerte** : la souris clignote en rouge (respiration rouge lente). L'effet d'éclairage choisi par l'utilisateur est remis dès que la batterie remonte à **25 % ou plus**, ou dès que la souris est en charge. Si vous choisissez vous-même un autre éclairage pendant l'alerte, votre choix est respecté et l'alerte ne revient qu'après être repassée par le seuil de retour à la normale.
+
+### Raccourcis sur appui long (souris)
+
+En plus de l'action normale d'un bouton (un appui court), la souris peut lancer un **raccourci quand on garde le bouton enfoncé** plus longtemps que le seuil choisi. Dans la carte **Appui long** de la page souris :
+
+- **Durée d'appui qui déclenche** : 450 ms par défaut, de 150 à 2000 ms (un glissement du curseur ne déclenche rien tant qu'on n'a pas relâché).
+- **Boutons 3 (clic molette), 4 (pouce arrière) et 5 (pouce avant)** : chacun peut recevoir une action multimédia (piste suivante, piste précédente, lecture / pause, arrêter la musique, sourdine, volume + ou −) ou une **macro enregistrée** (rejouée en entier au moment où le seuil est atteint). « Aucun (appui normal) » désactive le raccourci du bouton.
+- Une fois le raccourci déclenché, relâcher le bouton ne produit **pas** de clic normal en plus ; un appui plus court que le seuil rejoue simplement l'action normale du bouton.
+- Les raccourcis sont **actifs tant que Razer-Rust est ouvert** (la fenêtre peut être repliée près de l'horloge) et sont enregistrés dans `%APPDATA%\RazerRust\mouse_hold.json`. Ils passent par un crochet souris bas niveau (`WH_MOUSE_LL`) qui laisse passer sans les traiter les clics simulés par d'autres programmes.
 
 ### Réactif logiciel (clavier)
 
@@ -89,6 +99,10 @@ L'onglet **Casque & micro** pilote directement le son de Windows, quel que soit 
 - **Micro** : volume, sourdine et **vumètre** (barre de niveau qui suit la voix en direct pour vérifier que le micro capte bien ; il passe au vert, à l'orange puis au rouge quand le son sature).
 
 **Limite honnête (dont le boost de basses)** : Windows n'offre pas d'API générique pour régler les basses (y compris un simple « boost de basses »), l'égaliseur, le mode « jeu / film / musique » ou les effets surround d'un casque — cela dépend du pilote et de l'application du fabricant (Realtek Audio Console, THX Spatial, application Razer, ou Equalizer APO pour un égaliseur système). Razer-Rust ne propose donc **pas de faux égaliseur** : la carte l'explique et un bouton **« Ouvrir les réglages audio de Windows »** ouvre `control.exe mmsys.cpl`.
+
+### Écran de recherche de connexion
+
+Au lancement, tant qu'aucun appareil Razer n'est détecté, la fenêtre ne montre **rien de l'installation d'origine** : ni la Basilisk, ni le Huntsman, ni leurs photos. À la place, un écran de **recherche de connexion** explique comment brancher un appareil (câble USB ou récepteur sans fil 2,4 GHz, puis l'allumer), rappelle les appareils pris en charge et propose « Rechercher maintenant ». La recherche est de toute façon automatique : dès qu'un appareil Razer est reconnu, sa page s'ouvre toute seule ; s'il n'y en a plus aucun, l'écran de recherche revient. « Casque & micro » et « Macros », eux, fonctionnent sur n'importe quel PC, avec ou sans matériel Razer.
 
 ### Produits Razer détectés
 
@@ -198,19 +212,20 @@ Le workflow peut aussi être lancé à la main (onglet Actions → Release → R
 
 ```powershell
 cargo build --release     # exécutable dans target\release\razer-rust.exe
-cargo test --release      # tests (moteur réactif, heatmap progressive, Snap Tap multi-touches, lissage de la batterie, calculateur de piles, profils RGB par jeu, dispositions, macros, versions, icône de notification)
+cargo test --release      # tests (moteur réactif, heatmap progressive, Snap Tap multi-touches, lissage de la batterie, calculateur de piles et autonomie calculée, appui long souris, profils RGB par jeu, dispositions, macros, versions, icône de notification)
 ```
 
-- **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, audio Core Audio, WinHTTP, crochet clavier), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,8 Mo.
+- **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, audio Core Audio, WinHTTP, crochet clavier), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,5 Mo.
 - `src/razer.rs` : protocole HID Razer (feature reports 91 octets, CRC XOR, 3 tentatives).
 - `src/devices.rs` : registre des appareils (Basilisk et Huntsman gérés en détail) et découverte automatique des autres produits Razer.
 - `src/worker.rs` : thread unique qui pilote les appareils (dont le lissage de la batterie, l'alerte batterie faible et le compteur des piles), l'audio, le réactif (prioritaire : la souris n'est plus interrogée pendant), le Snap Tap, les macros, les profils et les profils RGB par jeu (jeu au premier plan, changement de profil) ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
-- `src/reactive.rs` : crochet clavier bas niveau (`WH_KEYBOARD_LL`) : moteur du réactif (matrice 5 × 15, codes scan physiques, heatmap progressive, couleur aléatoire ou fixe), Snap Tap logiciel (jusqu'à 8 touches, pile des touches tenues, réinjection des touches), lecture des raccourcis de macros et image personnalisée pour les profils RGB. Le rendu n'est envoyé que lorsque l'image change.
-- `src/piles.rs` : calculateur de piles rechargeables (capacité, autonomie, temps d'utilisation cumulé, estimation du pourcentage restant).
+- `src/reactive.rs` : crochets bas niveau clavier (`WH_KEYBOARD_LL`) et souris (`WH_MOUSE_LL`) : moteur du réactif (matrice 5 × 15, codes scan physiques, heatmap progressive, couleur aléatoire ou fixe), Snap Tap logiciel (jusqu'à 8 touches, pile des touches tenues, réinjection des touches), lecture des raccourcis de macros, image personnalisée pour les profils RGB et appui long des boutons de la souris (machine à états testée : clic normal rejoué, raccourci déclenché une seule fois). Le rendu n'est envoyé que lorsque l'image change.
+- `src/piles.rs` : calculateur de piles rechargeables (capacité, autonomie calculée d'après la capacité, temps d'utilisation cumulé, estimation du pourcentage restant).
+- `src/mousehold.rs` : raccourcis sur appui long de la souris (seuil, actions multimédia ou macros, fichier `mouse_hold.json`).
 - `src/rgbprofiles.rs` : profils RGB par jeu (couleurs par touche, exécutable associé, fenêtre au premier plan et fenêtres ouvertes sous Windows).
 - `src/macros.rs` : stockage, enregistrement, lecture fidèle (codes scan, délais) et raccourcis F6–F12.
 - `src/layout.rs` : disposition réelle du clavier Windows (langue + touches), pour afficher les bonnes lettres sur le schéma.
-- `src/app.rs` : interface egui, photos réelles, schémas vectoriels génériques, cartes de réglages, macros, casque et micro.
+- `src/app.rs` : interface egui, écran de recherche de connexion, photos réelles, schémas vectoriels génériques, cartes de réglages, macros, casque et micro.
 - `src/update.rs` : vérification des Releases GitHub et téléchargement (WinHTTP).
 - `src/tray.rs` : icône près de l'horloge (clic gauche = rouvrir, clic droit = Ouvrir / Quitter, bulle d'information, notifications Windows comme l'alerte batterie faible, recréation si l'explorateur redémarre) et instance unique (relance de l'exécutable = réafficher la fenêtre).
 - `src/profiles.rs` : profils JSON dans `%APPDATA%\RazerRust\profiles`, reprise unique de l'ancien dossier.

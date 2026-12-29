@@ -19,7 +19,7 @@ pub enum DeviceKind {
     Other,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceDef {
     pub pid: u16,
     pub name: &'static str,

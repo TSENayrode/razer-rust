@@ -13,7 +13,7 @@ on:
       version:
         description: "Version à publier (ex. 0.5.1)"
         required: true
-        default: "0.6.0"
+        default: "0.7.0"
 
 permissions:
   contents: write
@@ -108,6 +108,11 @@ jobs:
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
 
+            ### Nouveautés de la v0.7.0
+            - **Écran de recherche de connexion** : tant qu'aucun appareil Razer n'est détecté, la fenêtre n'affiche plus ni souris ni clavier (utile quand on n'a pas ce matériel) : seulement une recherche de connexion animée, les trois étapes pour brancher et allumer son appareil, la liste des appareils pris en charge et un bouton « Rechercher maintenant ». Dès qu'un appareil Razer est reconnu, sa page s'ouvre toute seule ; quand il n'y en a plus aucun, l'écran de recherche revient. Les outils « Casque & micro » et « Macros » restent disponibles pour n'importe quel PC.
+            - **Autonomie calculée d'après la capacité des piles (souris)** : plus besoin de saisir le nombre d'heures. Indiquez la capacité de vos piles rechargeables (mAh) : Razer-Rust en déduit l'autonomie estimée d'une charge (2000 mAh ≈ 450 h sur la Basilisk V3 X HyperSpeed, sur la base d'une consommation moyenne supposée d'environ 4,4 mA) et affiche le temps restant estimé à partir du temps d'utilisation.
+            - **Raccourcis sur appui long (souris)** : gardez les boutons 3, 4 ou 5 enfoncés plus longtemps que le seuil choisi (450 ms par défaut, de 150 à 2000 ms) pour lancer une action multimédia (piste suivante ou précédente, lecture / pause, arrêter, sourdine, volume + / −) ou jouer une macro enregistrée. Un appui court garde l'action normale du bouton. Les raccourcis fonctionnent tant que Razer-Rust est ouvert ; réglages conservés dans `%APPDATA%\RazerRust\mouse_hold.json`.
+            - **Interface plus économe** : la fenêtre n'est plus réveillée ni redessinée quand rien n'a changé (état audio, présence et réglages des appareils, toast), ce qui divise par environ 2,5 le processeur utilisé fenêtre ouverte au repos.
             ### Nouveautés de la v0.6.0
             - **Profils RGB par jeu (clavier)** : une couleur par touche, peinte à la main sur un mini-clavier (par exemple les touches de déplacement en rouge, la capacité et les pings en bleu pour Valorant), associée à l'exécutable du jeu (choisi dans la liste des fenêtres ouvertes ou saisi à la main). Le profil s'affiche tout seul sur le clavier dès que ce jeu est au premier plan, et l'effet d'éclairage choisi revient quand vous le quittez. Razer-Rust ne lit pas les raccourcis des jeux : les couleurs se choisissent touche par touche dans l'application. Un bouton « Appliquer » affiche aussi un profil à la main.
             - **Snap Tap avec plus de deux touches** : jusqu'à 8 touches surveillées (deux par défaut : positions physiques A / D, affichées Q / D en AZERTY). « + Ajouter une touche » puis la prochaine touche enfoncée est retenue ; « ✕ » retire une touche. La dernière enfoncée est prioritaire et, quand on la relâche, la plus récente des touches encore tenues reprend la main automatiquement.
