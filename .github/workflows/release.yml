@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version à publier (ex. 0.2.1)"
+        description: "Version à publier (ex. 0.3.1)"
         required: true
-        default: "0.2.0"
+        default: "0.3.0"
 
 permissions:
   contents: write
@@ -60,25 +60,26 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
-          $dir = "dist\razer-lite-$v-portable"
+          $dir = "dist\razer-rust-$v-portable"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item target\release\razer-lite.exe $dir\
+          Copy-Item target\release\razer-rust.exe $dir\
+          Copy-Item assets\icon.png "$dir\icone.png"
           @"
-          Razer Lite v$v - version portable
+          Razer-Rust v$v - version portable
           ================================
-          Lancez simplement razer-lite.exe : aucune installation n'est necessaire.
+          Lancez simplement razer-rust.exe : aucune installation n'est necessaire.
 
-          - Interface : double-clic sur razer-lite.exe.
-          - Diagnostic en lecture seule : razer-lite.exe --probe
-          - Verification de mise a jour : razer-lite.exe --check-update
+          - Interface : double-clic sur razer-rust.exe.
+          - Diagnostic en lecture seule : razer-rust.exe --probe
+          - Verification de mise a jour : razer-rust.exe --check-update
 
-          Vos reglages Razer (DPI, eclairage, boutons, reactif) restent dans l'appareil ;
-          les profils Razer Lite sont enregistres dans %APPDATA%\RazerLite\profiles.
+          Vos reglages Razer (DPI, eclairage, boutons, reactif, Snap Tap) restent dans l'appareil ;
+          les profils et les macros Razer-Rust sont enregistres dans %APPDATA%\RazerRust.
           Aucune image ni ressource externe n'est requise.
 
           Images produit (c) Razer, utilisees pour illustrer vos appareils.
           "@ | Set-Content -Path "$dir\LISEZMOI.txt" -Encoding UTF8
-          Compress-Archive -Path $dir -DestinationPath "dist\razer-lite-$v-portable.zip" -Force
+          Compress-Archive -Path $dir -DestinationPath "dist\razer-rust-$v-portable.zip" -Force
           Get-ChildItem dist | Format-Table Name, Length
 
       - name: Installateur Windows (Inno Setup)
@@ -87,7 +88,7 @@ jobs:
           $v = "${{ steps.ver.outputs.version }}"
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { throw "ISCC.exe introuvable (Inno Setup absent du runner)" }
-          & $iscc "/DMyAppVersion=$v" "installer\razer-lite.iss"
+          & $iscc "/DMyAppVersion=$v" "installer\razer-rust.iss"
           if ($LASTEXITCODE -ne 0) { throw "Echec de la compilation de l'installateur" }
           Get-ChildItem dist | Format-Table Name, Length
 
@@ -95,22 +96,29 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          name: Razer Lite v${{ steps.ver.outputs.version }}
+          name: Razer-Rust v${{ steps.ver.outputs.version }}
           generate_release_notes: true
           body: |
-            ## Razer Lite v${{ steps.ver.outputs.version }}
+            ## Razer-Rust v${{ steps.ver.outputs.version }}
 
-            Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed), sans Synapse.
+            Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
+
+            ### Nouveautés de la v0.3.0
+            - **Razer-Rust** : nouvelle identité, nouvelle icône (fenêtre, exécutable, installateur).
+            - **Réactif logiciel repensé** : lettres de la disposition réelle de votre PC (toutes langues), heatmap qui diffuse la lumière sur les touches voisines, couleurs aléatoires ou fixes.
+            - **Snap Tap** (émulation logicielle, positions physiques A / D) et **macros** (enregistrement, lecture, raccourcis globaux F6–F12).
+            - **Étages DPI** réunis dans l'onglet Sensibilité.
+            - **Tous les produits Razer** branchés sont détectés et listés ; les modèles non détaillés ont un schéma vectoriel générique et les réglages reconnus.
 
             ### Fichiers
-            - **razer-lite-${{ steps.ver.outputs.version }}-setup.exe** : installateur Windows (raccourci menu Démarrer + Bureau, désinstallation propre).
-            - **razer-lite-${{ steps.ver.outputs.version }}-portable.zip** : version portable, à décompresser puis lancer `razer-lite.exe`.
+            - **razer-rust-${{ steps.ver.outputs.version }}-setup.exe** : installateur Windows (raccourci menu Démarrer + Bureau, désinstallation propre).
+            - **razer-rust-${{ steps.ver.outputs.version }}-portable.zip** : version portable, à décompresser puis lancer `razer-rust.exe`.
 
             ### Mise à jour depuis l'application
-            Lancez Razer Lite : si une version plus récente est publiée ici, un bouton « Installer maintenant » apparaît en bas à gauche.
-            En ligne de commande : `razer-lite.exe --check-update`.
+            Lancez Razer-Rust : si une version plus récente est publiée ici, un bouton « Installer maintenant » apparaît en bas à gauche.
+            En ligne de commande : `razer-rust.exe --check-update`.
           files: |
-            dist/razer-lite-${{ steps.ver.outputs.version }}-setup.exe
-            dist/razer-lite-${{ steps.ver.outputs.version }}-portable.zip
+            dist/razer-rust-${{ steps.ver.outputs.version }}-setup.exe
+            dist/razer-rust-${{ steps.ver.outputs.version }}-portable.zip
           draft: false
           prerelease: false

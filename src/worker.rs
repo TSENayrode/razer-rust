@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::audio::{self, AudioState};
-use crate::devices::{by_pid, DeviceDef, DeviceKind, KNOWN};
-use crate::hid::{enumerate_hid, RAZER_VID};
+use crate::devices::{self, by_pid, DeviceDef, DeviceKind};
+use crate::hid::enumerate_hid;
+use crate::macros::{self, Macro, MacroEvent};
 use crate::profiles::{self, Profile};
-use crate::razer::{ButtonMap, DpiStage, Effect, RazerDevice, HID_BUF_SIZE};
+use crate::razer::{ButtonMap, DpiStage, Effect, RazerDevice};
 use crate::reactive::{self, Frame, KeyEvent, Reactive, ReactiveTune, FRAME_INTERVAL};
 
 /// Délai entre deux rafraîchissements automatiques (batterie, présence).
@@ -21,6 +22,10 @@ const AUTO_REFRESH: Duration = Duration::from_secs(8);
 const DPI_WATCH: Duration = Duration::from_millis(650);
 /// Relecture du volume / muet du casque et du micro (pour suivre les changements faits ailleurs).
 const AUDIO_POLL: Duration = Duration::from_secs(3);
+/// Réveil régulier pour vider la file du crochet clavier (toujours actif : Snap Tap, raccourcis, réactif).
+const HOOK_POLL: Duration = Duration::from_millis(40);
+/// Réveil pendant un enregistrement de macro : plus court pour noter les délais avec précision.
+const RECORD_POLL: Duration = Duration::from_millis(15);
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -35,8 +40,20 @@ pub enum Command {
     /// Clavier : active / désactive l'effet réactif logiciel.
     /// restore = effet firmware à remettre quand on quitte le mode.
     SetReactive { pid: u16, on: bool, restore: Effect, rgb: (u8, u8, u8), speed: u8, tune: ReactiveTune },
-    /// Réglages du réactif (vitesse, halo), appliqués tout de suite s'il tourne.
+    /// Réglages du réactif (vitesse, halo, couleurs aléatoires ou fixes), appliqués tout de suite.
     SetReactiveTune { tune: ReactiveTune },
+    /// Active ou coupe le Snap Tap logiciel (dernier appui prioritaire entre les deux touches A/D).
+    SetSnapTap { on: bool },
+    /// Commence l'enregistrement d'une macro (nom, raccourci de lecture 0 ou F6–F12).
+    MacroRecordStart { name: String, hotkey: u16 },
+    /// Arrête l'enregistrement de macro ; save = vrai pour l'enregistrer, faux pour l'abandonner.
+    MacroRecordStop { save: bool },
+    /// Rejoue une macro enregistrée.
+    MacroPlay { name: String },
+    /// Supprime une macro enregistrée.
+    MacroDelete { name: String },
+    /// Change le raccourci de lecture d'une macro (0 = aucun).
+    MacroSetHotkey { name: String, hotkey: u16 },
     /// Casque / micro : volume (0 à 1) ou sourdine du périphérique audio par défaut de Windows.
     SetVolume { input: bool, volume: f32 },
     SetMute { input: bool, mute: bool },
@@ -53,6 +70,10 @@ pub enum Event {
     ReactiveFrame(Frame),
     /// État du casque (sortie) et du micro (entrée).
     Audio(AudioState),
+    /// Liste complète des macros enregistrées (après chargement ou modification).
+    Macros(Vec<Macro>),
+    /// Vrai quand un enregistrement de macro est en cours.
+    MacroRecording(bool),
 }
 
 /// Bouton de souris : son action sur la couche normale et sur la couche HyperShift.
@@ -66,7 +87,8 @@ pub struct ButtonSlot {
 #[derive(Debug, Clone)]
 pub struct DeviceState {
     pub pid: u16,
-    pub def: &'static DeviceDef,
+    /// Définition de l'appareil (produit connu ou produit générique détecté).
+    pub def: DeviceDef,
     pub connected: bool,
     pub battery: Option<Result<u8, String>>,
     pub charging: Option<Result<bool, String>>,
@@ -82,11 +104,11 @@ pub struct DeviceState {
 
 impl DeviceState {
     /// État vide (avant la première lecture).
-    pub fn initial(def: &'static DeviceDef) -> Self {
+    pub fn initial(def: DeviceDef) -> Self {
         Self::empty(def, false)
     }
 
-    fn empty(def: &'static DeviceDef, connected: bool) -> Self {
+    fn empty(def: DeviceDef, connected: bool) -> Self {
         Self {
             pid: def.pid,
             def,
@@ -101,21 +123,6 @@ impl DeviceState {
             reactive: false,
         }
     }
-}
-
-/// PID des appareils connus branchés, avec une interface de contrôle Razer (91 octets).
-pub fn scan_presence() -> Vec<u16> {
-    let all = enumerate_hid();
-    let mut out = Vec::new();
-    for d in KNOWN.iter() {
-        let present = all
-            .iter()
-            .any(|i| i.vid == RAZER_VID && i.pid == d.pid && i.feature_len == HID_BUF_SIZE as u16);
-        if present {
-            out.push(d.pid);
-        }
-    }
-    out
 }
 
 /// Boutons remappables : molette (3), pouce arrière (4), pouce avant (5), gâchette multifonction (57),
@@ -144,6 +151,17 @@ struct ActiveReactive {
     last_tick: Instant,
 }
 
+/// Enregistrement de macro en cours.
+struct Recording {
+    name: String,
+    hotkey: u16,
+    events: Vec<MacroEvent>,
+    /// Instant du dernier événement noté (pour calculer le délai suivant).
+    last: Instant,
+    /// Instant du début (limite de durée).
+    started: Instant,
+}
+
 struct Worker {
     tx: Sender<Event>,
     ctx: egui::Context,
@@ -152,6 +170,10 @@ struct Worker {
     reactive: Option<ActiveReactive>,
     tune: ReactiveTune,
     hook_rx: Option<Receiver<KeyEvent>>,
+    macros: Vec<Macro>,
+    recording: Option<Recording>,
+    /// Vrai tant que la touche de raccourci (F6–F12) est tenue : anti-répétition.
+    hotkey_down: bool,
     audio_ready: bool,
     last_audio: Instant,
     last_watch: Instant,
@@ -188,9 +210,23 @@ impl Worker {
 
     /// Relit tout l'état d'un appareil (lectures uniquement).
     fn read_device(&mut self, pid: u16, connected: bool) -> DeviceState {
-        let def = match by_pid(pid) {
-            Some(d) => d,
-            None => unreachable!(),
+        let Some(def) = by_pid(pid) else {
+            // Appareil retiré du registre entre-temps : état minimal.
+            let fallback = DeviceDef {
+                pid,
+                name: "Razer",
+                kind: DeviceKind::Other,
+                wait_ms: 4,
+                tx: 0x1F,
+                led: 0,
+                dpi_max: 0,
+                battery: false,
+                dpi: false,
+                lighting: false,
+                polling: false,
+                normal_mode: true,
+            };
+            return DeviceState::empty(fallback, false);
         };
         let mut state = DeviceState::empty(def, connected);
         if !connected {
@@ -234,9 +270,10 @@ impl Worker {
         state
     }
 
-    /// Vérifie la présence (énumération HID) puis relit chaque appareil présent.
+    /// Vérifie la présence (énumération HID, avec découverte des nouveaux produits Razer) puis
+    /// relit chaque appareil présent.
     fn refresh(&mut self) {
-        let present = scan_presence();
+        let present = devices::discover(&enumerate_hid());
         // Oublie les handles des appareils débranchés.
         let gone: Vec<u16> = self
             .handles
@@ -248,8 +285,12 @@ impl Worker {
             self.handles.remove(&pid);
         }
         self.emit(Event::Presence(present.clone()));
-        for def in KNOWN.iter() {
+        for def in devices::all() {
             let connected = present.contains(&def.pid);
+            if !connected && !self.states.contains_key(&def.pid) {
+                // Un appareil découvert puis débranché avant sa première lecture : inutile de l'annoncer.
+                continue;
+            }
             let state = self.read_device(def.pid, connected);
             self.states.insert(def.pid, state.clone());
             self.emit(Event::Snapshot(state));
@@ -328,7 +369,7 @@ impl Worker {
                 self.after_write(pid, result, format!("Luminosité : {pct} %"));
             }
             Command::SetReactive { pid, on, restore, rgb, speed, tune } => {
-                self.tune = ReactiveTune { speed: tune.speed.clamp(1, 4), bloom: tune.bloom.min(100) };
+                self.tune = norm_tune(tune);
                 if !on {
                     if self.reactive.is_some() {
                         self.stop_reactive(true);
@@ -341,14 +382,12 @@ impl Worker {
                     return;
                 }
                 self.stop_reactive(true);
-                reactive::start_hook();
-                if self.hook_rx.is_none() {
-                    self.hook_rx = reactive::take_receiver();
+                if !self.wait_hook() {
+                    self.toast(false, "Le crochet clavier n'a pas pu être installé : le mode réactif ne peut pas fonctionner".to_string());
+                    return;
                 }
                 // Les appuis qui précèdent l'activation ne comptent pas.
-                if let Some(rx) = &self.hook_rx {
-                    while rx.try_recv().is_ok() {}
-                }
+                self.flush_hook();
                 match self.device(pid) {
                     Ok(_) => {
                         self.reactive = Some(ActiveReactive {
@@ -364,8 +403,40 @@ impl Worker {
                 }
             }
             Command::SetReactiveTune { tune } => {
-                self.tune = ReactiveTune { speed: tune.speed.clamp(1, 4), bloom: tune.bloom.min(100) };
+                self.tune = norm_tune(tune);
             }
+            Command::SetSnapTap { on } => {
+                reactive::set_snap_tap(on);
+                let ok = !on || self.wait_hook();
+                if ok {
+                    self.toast(
+                        true,
+                        if on {
+                            "Snap Tap activé : entre les deux touches A/D (positions physiques), la dernière enfoncée est toujours prioritaire".to_string()
+                        } else {
+                            "Snap Tap désactivé".to_string()
+                        },
+                    );
+                } else {
+                    reactive::set_snap_tap(false);
+                    self.toast(false, "Le crochet clavier n'a pas pu être installé : Snap Tap indisponible".to_string());
+                }
+            }
+            Command::MacroRecordStart { name, hotkey } => self.start_recording(name, hotkey),
+            Command::MacroRecordStop { save } => self.finish_recording(save, false),
+            Command::MacroPlay { name } => match self.macros.iter().find(|m| m.name == name).cloned() {
+                Some(m) => self.start_play(&m),
+                None => self.toast(false, format!("Macro « {name} » introuvable")),
+            },
+            Command::MacroDelete { name } => {
+                let before = self.macros.len();
+                self.macros.retain(|m| !m.name.eq_ignore_ascii_case(&name));
+                if self.macros.len() != before {
+                    self.save_macros();
+                    self.toast(true, format!("Macro « {name} » supprimée"));
+                }
+            }
+            Command::MacroSetHotkey { name, hotkey } => self.set_macro_hotkey(&name, hotkey),
             Command::SetVolume { input, volume } => {
                 let flow = if input { audio::INPUT } else { audio::OUTPUT };
                 let r = if self.audio_ready { audio::set_volume(flow, volume) } else { Err("audio Windows indisponible".to_string()) };
@@ -461,11 +532,13 @@ impl Worker {
             }
         }
 
-        // 3) Réglages du réactif logiciel.
-        self.tune = ReactiveTune {
-            speed: profile.reactive_speed.unwrap_or(self.tune.speed).clamp(1, 4),
-            bloom: profile.reactive_bloom.unwrap_or(self.tune.bloom).min(100),
-        };
+        // 3) Réglages du réactif logiciel (couleur fixe : inchangée).
+        self.tune = norm_tune(ReactiveTune {
+            speed: profile.reactive_speed.unwrap_or(self.tune.speed),
+            bloom: profile.reactive_bloom.unwrap_or(self.tune.bloom),
+            random: profile.reactive_random.unwrap_or(self.tune.random),
+            rgb: self.tune.rgb,
+        });
 
         let first_err = results.into_iter().find_map(|r| r.err());
         match first_err {
@@ -478,7 +551,7 @@ impl Worker {
                 self.toast(true, format!("Profil « {} » appliqué", profile.name));
             }
         }
-        if self.handles.contains_key(&pid) || scan_presence().contains(&pid) {
+        if self.handles.contains_key(&pid) || devices::discover(&enumerate_hid()).contains(&pid) {
             let state = self.read_device(pid, true);
             self.states.insert(pid, state.clone());
             self.emit(Event::Snapshot(state));
@@ -509,20 +582,8 @@ impl Worker {
         }
     }
 
-    /// Une image d'animation : consomme les appuis en attente puis n'écrit au clavier que si l'image change.
+    /// Une image d'animation : n'écrit au clavier que si l'image change.
     fn tick_reactive(&mut self) {
-        if let Some(rx) = &self.hook_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(ev) => {
-                        if let Some(active) = &mut self.reactive {
-                            active.session.on_key(ev);
-                        }
-                    }
-                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                }
-            }
-        }
         let tune = self.tune;
         let Some(active) = self.reactive.as_mut() else { return };
         let Some(frame) = active.session.tick(Instant::now(), tune) else { return };
@@ -573,27 +634,27 @@ impl Worker {
     /// Sondage léger : relit uniquement l'étage DPI actif de la souris et prévient l'interface s'il a changé.
     fn watch_stages(&mut self) {
         let mut any_ok = false;
-        for def in KNOWN.iter() {
-            if !def.dpi || !self.handles.contains_key(&def.pid) {
-                continue;
-            }
-            let connected = self.states.get(&def.pid).map(|s| s.connected).unwrap_or(false);
-            if !connected {
-                continue;
-            }
-            let read = match self.handles.get(&def.pid) {
+        let pids: Vec<u16> = self
+            .states
+            .values()
+            .filter(|s| s.connected && s.def.dpi)
+            .filter(|s| self.handles.contains_key(&s.pid))
+            .map(|s| s.pid)
+            .collect();
+        for pid in pids {
+            let read = match self.handles.get(&pid) {
                 Some(dev) => dev.get_dpi_stages(),
                 None => continue,
             };
             let Ok((active, stages)) = read else { continue };
             any_ok = true;
-            let changed = match self.states.get(&def.pid).and_then(|s| s.stages.clone()) {
+            let changed = match self.states.get(&pid).and_then(|s| s.stages.clone()) {
                 Some(Ok((a, old))) => a != active || old.len() != stages.len() || old.iter().zip(stages.iter()).any(|(x, y)| x != y),
                 _ => false,
             };
             if changed {
                 let mut snapshot = None;
-                if let Some(state) = self.states.get_mut(&def.pid) {
+                if let Some(state) = self.states.get_mut(&pid) {
                     state.stages = Some(Ok((active, stages)));
                     snapshot = Some(state.clone());
                 }
@@ -634,6 +695,203 @@ impl Worker {
             }
         }
     }
+
+    // ---- Crochet clavier, Snap Tap, raccourcis et macros ----
+
+    /// S'assure que le crochet clavier est installé (il l'est dès le démarrage du worker).
+    fn wait_hook(&mut self) -> bool {
+        reactive::start_hook();
+        if self.hook_rx.is_none() {
+            self.hook_rx = reactive::take_receiver();
+        }
+        for _ in 0..40 {
+            if reactive::hook_installed() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        reactive::hook_installed()
+    }
+
+    /// Jette les appuis en attente (ils ne doivent pas compter pour la suite).
+    fn flush_hook(&mut self) {
+        if let Some(rx) = &self.hook_rx {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
+    /// Traite tous les appuis en attente dans la file du crochet.
+    fn drain_hook(&mut self) {
+        loop {
+            let ev = match &self.hook_rx {
+                Some(rx) => match rx.try_recv() {
+                    Ok(ev) => ev,
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                },
+                None => break,
+            };
+            self.on_key_event(ev);
+        }
+    }
+
+    /// Un appui ou un relâchement arrive du crochet : enregistrement de macro, raccourci ou réactif.
+    fn on_key_event(&mut self, ev: KeyEvent) {
+        if ev.injected {
+            return;
+        }
+        // 1) Enregistrement de macro : chaque appui / relâchement est noté avec son délai.
+        if let Some(rec) = self.recording.as_mut() {
+            let now = Instant::now();
+            let dt = now.duration_since(rec.last).as_millis().min(60_000) as u32;
+            rec.last = now;
+            if rec.events.len() < macros::MAX_EVENTS {
+                rec.events.push(MacroEvent { dt, scan: ev.scan as u16, ext: ev.extended, down: ev.down });
+            }
+            // Durée maximale atteinte : on arrête et on enregistre automatiquement.
+            if now.duration_since(rec.started).as_millis() as u64 >= macros::MAX_SPAN_MS as u64 {
+                self.finish_recording(true, true);
+            }
+            return;
+        }
+        // 2) Raccourci de lecture d'une macro (F6–F12), avalé par le crochet pour ne pas fuir.
+        if !ev.extended && ev.scan <= 0xFF && macros::is_hotkey(ev.scan as u16) {
+            let scan = ev.scan as u16;
+            if ev.down {
+                if !self.hotkey_down {
+                    self.hotkey_down = true;
+                    if let Some(m) = self.macros.iter().find(|m| m.hotkey == scan).cloned() {
+                        self.start_play(&m);
+                    }
+                }
+            } else {
+                self.hotkey_down = false;
+            }
+            return;
+        }
+        // 3) Mode réactif : la touche s'allume.
+        if let Some(active) = &mut self.reactive {
+            active.session.on_key(ev, self.tune);
+        }
+    }
+
+    /// Lance la lecture d'une macro dans son thread dédié.
+    fn start_play(&mut self, m: &Macro) {
+        match macros::play(m) {
+            Ok(()) => self.toast(true, format!("Macro « {} » en lecture", m.name)),
+            Err(e) => self.toast(false, format!("Macro « {} » : {e}", m.name)),
+        }
+    }
+
+    /// Démarre l'enregistrement d'une macro (les touches sont alors avalées, rien ne s'écrit ailleurs).
+    fn start_recording(&mut self, name: String, hotkey: u16) {
+        if self.recording.is_some() {
+            self.toast(false, "Un enregistrement est déjà en cours".to_string());
+            return;
+        }
+        let name = match macros::valid_name(&name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.toast(false, e);
+                return;
+            }
+        };
+        if self.macros.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
+            self.toast(false, format!("Une macro « {name} » existe déjà : choisissez un autre nom ou supprimez-la d'abord"));
+            return;
+        }
+        let hotkey = if macros::is_hotkey(hotkey) { hotkey } else { 0 };
+        if hotkey != 0 && self.macros.iter().any(|m| m.hotkey == hotkey) {
+            self.toast(
+                false,
+                format!("Le raccourci {} est déjà utilisé par une autre macro", macros::hotkey_label(hotkey)),
+            );
+            return;
+        }
+        if !self.wait_hook() {
+            self.toast(false, "Le crochet clavier n'a pas pu être installé : impossible d'enregistrer une macro".to_string());
+            return;
+        }
+        // Les appuis qui précèdent le début de l'enregistrement ne comptent pas.
+        self.flush_hook();
+        reactive::set_recording(true);
+        let now = Instant::now();
+        self.recording = Some(Recording { name, hotkey, events: Vec::new(), last: now, started: now });
+        self.emit(Event::MacroRecording(true));
+        self.toast(
+            true,
+            "Enregistrement en cours : tapez votre séquence, puis cliquez sur « Arrêter et enregistrer »".to_string(),
+        );
+    }
+
+    /// Termine l'enregistrement en cours : l'enregistre (save) ou l'abandonne.
+    fn finish_recording(&mut self, save: bool, auto: bool) {
+        let Some(rec) = self.recording.take() else { return };
+        reactive::set_recording(false);
+        self.emit(Event::MacroRecording(false));
+        if !save {
+            self.toast(true, "Enregistrement abandonné : aucune macro créée".to_string());
+            return;
+        }
+        if rec.events.is_empty() {
+            self.toast(false, "Aucune touche enregistrée : macro abandonnée".to_string());
+            return;
+        }
+        let count = rec.events.len();
+        let limit = if count >= macros::MAX_EVENTS {
+            " — nombre maximal d'événements atteint"
+        } else if auto {
+            " — durée maximale atteinte"
+        } else {
+            ""
+        };
+        let m = Macro { name: rec.name.clone(), hotkey: rec.hotkey, events: rec.events };
+        match self.macros.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&m.name)) {
+            Some(slot) => *slot = m,
+            None => self.macros.push(m),
+        }
+        self.macros.sort_by_key(|m| m.name.to_lowercase());
+        self.save_macros();
+        let shortcut = if rec.hotkey != 0 {
+            format!(" · lecture avec {}", macros::hotkey_label(rec.hotkey))
+        } else {
+            String::new()
+        };
+        self.toast(true, format!("Macro « {} » enregistrée ({count} événements{limit}){shortcut}", rec.name));
+    }
+
+    /// Écrit les macros sur le disque, réarme les raccourcis et prévient l'interface.
+    fn save_macros(&mut self) {
+        if let Err(e) = macros::save_all(&self.macros) {
+            self.toast(false, format!("Macros non sauvegardées : {e}"));
+        }
+        reactive::set_macro_hotkeys(macros::hotkey_mask(self.macros.iter()));
+        self.emit(Event::Macros(self.macros.clone()));
+    }
+
+    /// Attribue (ou retire, avec 0) le raccourci de lecture d'une macro. Un raccourci n'est utilisé que par une macro.
+    fn set_macro_hotkey(&mut self, name: &str, hotkey: u16) {
+        let hotkey = if macros::is_hotkey(hotkey) { hotkey } else { 0 };
+        let Some(pos) = self.macros.iter().position(|m| m.name == name) else { return };
+        if hotkey != 0 {
+            for (i, m) in self.macros.iter_mut().enumerate() {
+                if i != pos && m.hotkey == hotkey {
+                    m.hotkey = 0;
+                }
+            }
+        }
+        self.macros[pos].hotkey = hotkey;
+        self.save_macros();
+        if hotkey == 0 {
+            self.toast(true, format!("Raccourci retiré de « {name} »"));
+        } else {
+            self.toast(true, format!("« {name} » se lance désormais avec {}", macros::hotkey_label(hotkey)));
+        }
+    }
+}
+
+/// Borne les réglages du réactif à des valeurs valides.
+fn norm_tune(t: ReactiveTune) -> ReactiveTune {
+    ReactiveTune { speed: t.speed.clamp(1, 4), bloom: t.bloom.min(100), random: t.random, rgb: t.rgb }
 }
 
 /// Lance le thread de fond ; le contexte egui sert à réveiller l'interface.
@@ -643,6 +901,11 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
         .spawn(move || {
             // Core Audio (casque / micro) : initialisé sur ce thread, qui en est le seul utilisateur.
             let audio_ready = audio::init();
+            // Le crochet clavier est installé une fois pour toutes : Snap Tap, raccourcis de macros et
+            // mode réactif partagent la même file d'appuis, vidée à chaque tour de la boucle.
+            reactive::start_hook();
+            let loaded = macros::load();
+            reactive::set_macro_hotkeys(macros::hotkey_mask(loaded.iter()));
             let mut worker = Worker {
                 tx: event_tx,
                 ctx,
@@ -650,12 +913,16 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                 states: HashMap::new(),
                 reactive: None,
                 tune: ReactiveTune::default(),
-                hook_rx: None,
+                hook_rx: reactive::take_receiver(),
+                macros: loaded,
+                recording: None,
+                hotkey_down: false,
                 audio_ready,
                 last_audio: Instant::now(),
                 last_watch: Instant::now(),
                 watch_interval: DPI_WATCH,
             };
+            worker.emit(Event::Macros(worker.macros.clone()));
             worker.poll_audio();
             worker.refresh();
             let mut last_refresh = Instant::now();
@@ -665,6 +932,13 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                     // En mode réactif, on se réveille à la cadence des images (~25 par seconde).
                     timeout = timeout.min(FRAME_INTERVAL.saturating_sub(active.last_tick.elapsed()));
                 }
+                if worker.recording.is_some() {
+                    // Enregistrement de macro : réveil rapproché pour noter les délais avec précision.
+                    timeout = timeout.min(RECORD_POLL);
+                } else if worker.hook_rx.is_some() {
+                    // Le crochet est permanent : on vide sa file régulièrement, même sans réactif ni macro.
+                    timeout = timeout.min(HOOK_POLL);
+                }
                 timeout = timeout.min(worker.watch_interval.saturating_sub(worker.last_watch.elapsed()));
                 if worker.audio_ready {
                     timeout = timeout.min(AUDIO_POLL.saturating_sub(worker.last_audio.elapsed()));
@@ -673,11 +947,14 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                     Ok(cmd) => worker.handle(cmd),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
-                        // L'interface se ferme : on remet l'effet firmware du clavier.
+                        // L'interface se ferme : on arrête l'enregistrement et on remet l'effet firmware du clavier.
+                        reactive::set_recording(false);
                         worker.stop_reactive(true);
                         break;
                     }
                 }
+                // Les appuis arrivés pendant le traitement d'une commande sont traités tout de suite.
+                worker.drain_hook();
                 if let Some(active) = &worker.reactive {
                     if active.last_tick.elapsed() >= FRAME_INTERVAL {
                         worker.tick_reactive();

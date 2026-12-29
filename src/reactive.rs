@@ -1,12 +1,18 @@
-//! Effet réactif logiciel du clavier.
+//! Effet réactif logiciel du clavier, Snap Tap logiciel et crochet clavier bas niveau.
 //!
-//! Un crochet clavier bas niveau (WH_KEYBOARD_LL) observe les appuis sans jamais bloquer ni
-//! modifier la frappe. Chaque touche du Huntsman Mini (matrice 5 × 15) s'allume avec une couleur
-//! aléatoire par appui ; plus on martèle une touche, plus elle monte jusqu'à 100 %, et elle
-//! diffuse un léger halo de sa couleur sur les touches voisines.
+//! Un crochet clavier bas niveau (WH_KEYBOARD_LL) observe les appuis. Il sert à trois choses :
+//! - **Réactif** : chaque touche du clavier (matrice 5 × 15) s'allume, une couleur aléatoire à
+//!   chaque nouvel appui (ou une couleur fixe au choix) ; plus on martèle une touche, plus elle
+//!   monte jusqu'à 100 % et plus elle diffuse sa couleur sur les touches voisines, comme une
+//!   **heatmap** (propagation croissante jusqu'à deux touches de distance), puis tout s'éteint.
+//! - **Snap Tap logiciel** : quand deux touches opposées (A/D, positions physiques) sont tenues
+//!   en même temps, la première est relâchée dès que la seconde est enfoncée (dernier appui
+//!   prioritaire), et les relâchements devenus inutiles sont avalés.
+//! - **Macros** : pendant un enregistrement, les touches sont avalées et transmises au fil
+//!   d'enregistrement ; le raccourci de lecture d'une macro ne fuit jamais vers l'application active.
 //!
 //! Les touches sont repérées par leur CODE SCAN physique (set 1), pas par leur code virtuel :
-//! le clavier est en AZERTY, où « A » et « Q » sont inversés par rapport au QWERTY.
+//! le rendu est donc identique sur tous les claviers du monde (AZERTY, QWERTY, QWERTZ…).
 //! Le rendu est envoyé au clavier uniquement quand l'image change (aucune écriture au repos).
 
 use std::sync::mpsc::{Receiver, Sender};
@@ -29,18 +35,25 @@ pub struct KeyEvent {
     /// Touche « étendue » (Ctrl droit, AltGr, Win, Menu, flèches…).
     pub extended: bool,
     pub down: bool,
+    /// Code virtuel Windows (sert aux raccourcis de macros).
+    pub vk: u16,
+    /// Événement fabriqué par l'application elle-même (SendInput d'une macro) : ignoré partout.
+    pub injected: bool,
 }
 
-/// Réglages du mode réactif : vitesse de montée / retombée (1 à 4) et force du halo (0 à 100 %).
+/// Réglages du mode réactif : vitesse de montée / retombée (1 à 4), force du halo (0 à 100 %),
+/// couleurs aléatoires (une teinte par appui) ou couleur fixe `rgb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReactiveTune {
     pub speed: u8,
     pub bloom: u8,
+    pub random: bool,
+    pub rgb: (u8, u8, u8),
 }
 
 impl Default for ReactiveTune {
     fn default() -> Self {
-        Self { speed: 2, bloom: 60 }
+        Self { speed: 2, bloom: 70, random: true, rgb: (0x44, 0xD6, 0x2C) }
     }
 }
 
@@ -54,10 +67,15 @@ impl ReactiveTune {
             _ => 2.3,
         }
     }
+
+    /// Couleur fixe (0..1) utilisée quand les couleurs aléatoires sont désactivées.
+    pub fn fixed_color(&self) -> (f32, f32, f32) {
+        (self.rgb.0 as f32 / 255.0, self.rgb.1 as f32 / 255.0, self.rgb.2 as f32 / 255.0)
+    }
 }
 
-/// Position (ligne, colonne) de la LED d'une touche dans la matrice du Huntsman Mini,
-/// à partir de son code scan physique (set 1) et du drapeau « touche étendue ».
+/// Position (ligne, colonne) de la LED d'une touche dans la matrice (5 × 15), à partir de son
+/// code scan physique (set 1) et du drapeau « touche étendue ».
 /// None = touche sans LED (F1–F12, pavé, flèches, Fn droite…) ou inconnue.
 pub fn cell_of(scan: u32, extended: bool) -> Option<(usize, usize)> {
     if extended {
@@ -102,6 +120,67 @@ pub fn cell_of(scan: u32, extended: bool) -> Option<(usize, usize)> {
     Some((rc.0 as usize, rc.1 as usize))
 }
 
+// ---- Snap Tap logiciel : machine à états (dernier appui prioritaire) ----
+
+/// Touches opposées gérées par le Snap Tap : positions physiques de A (0x1E) et D (0x20), qui
+/// correspondent aussi aux touches ZQSD d'un clavier AZERTY (gaucherche / droite).
+pub const SNAP_SCANS: [u16; 2] = [0x1E, 0x20];
+
+/// Ce que le crochet doit faire d'un appui après l'avoir confié à la machine Snap Tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapAction {
+    /// Transmettre la touche normalement.
+    Pass,
+    /// Avaler l'événement (relâchement déjà effectué, ou répétition d'une touche relâchée).
+    Swallow,
+    /// Transmettre l'appui et relâcher d'abord l'autre touche (indice 0 ou 1).
+    ReleaseOther(usize),
+}
+
+/// État du Snap Tap : présence physique des deux touches et touches déjà relâchées par le logiciel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapState {
+    pub phys: [bool; 2],
+    pub suppressed: [bool; 2],
+}
+
+impl SnapState {
+    /// Traite un événement physique (non injecté) sur la touche `idx` (0 = A, 1 = D).
+    pub fn on_key(&mut self, idx: usize, down: bool) -> SnapAction {
+        let other = 1 - idx;
+        if down {
+            if !self.phys[idx] {
+                self.phys[idx] = true;
+                if self.phys[other] && !self.suppressed[other] {
+                    self.suppressed[other] = true;
+                    return SnapAction::ReleaseOther(other);
+                }
+                SnapAction::Pass
+            } else if self.suppressed[idx] {
+                // Répétition automatique d'une touche déjà relâchée : on l'ignore.
+                SnapAction::Swallow
+            } else {
+                SnapAction::Pass
+            }
+        } else {
+            self.phys[idx] = false;
+            if self.suppressed[idx] {
+                self.suppressed[idx] = false;
+                // La touche a déjà été relâchée par le logiciel : ce relâchement est sans objet.
+                SnapAction::Swallow
+            } else {
+                SnapAction::Pass
+            }
+        }
+    }
+
+    /// Oublie tout (Snap Tap désactivé) : les prochains relâchements repasseront normalement.
+    pub fn reset(&mut self) {
+        self.phys = [false, false];
+        self.suppressed = [false, false];
+    }
+}
+
 // ---- Crochet clavier (installé une seule fois, sur son propre thread) ----
 
 static KEY_TX: OnceLock<Mutex<Sender<KeyEvent>>> = OnceLock::new();
@@ -110,20 +189,60 @@ static HOOK_STARTED: OnceLock<()> = OnceLock::new();
 
 #[cfg(windows)]
 mod hook {
-    use super::{KEY_RX, KEY_TX, KeyEvent};
+    use super::{KEY_RX, KEY_TX, KeyEvent, SNAP_SCANS, SnapAction, SnapState};
+    use crate::macros::HOTKEYS;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::mpsc::channel;
+    use std::sync::Mutex;
     use std::thread;
 
     /// Vrai quand le crochet clavier est bien installé auprès de Windows.
     pub static HOOK_OK: AtomicBool = AtomicBool::new(false);
+    /// Snap Tap logiciel actif.
+    static SNAP_ON: AtomicBool = AtomicBool::new(false);
+    static SNAP: Mutex<SnapState> = Mutex::new(SnapState { phys: [false, false], suppressed: [false, false] });
+    /// Enregistrement de macro en cours : toutes les touches sont avalées et transmises.
+    static RECORDING: AtomicBool = AtomicBool::new(false);
+    /// Touches physiquement tenues pendant l'enregistrement (pour filtrer les répétitions).
+    static REC_DOWN: Mutex<[bool; 64]> = Mutex::new([false; 64]);
+    /// Raccourcis de lecture de macros à avaler : bit i = HOTKEYS[i] (F6–F12), 0 = aucun.
+    static HOTKEY_MASK: AtomicU8 = AtomicU8::new(0);
+    /// Marque des événements injectés par l'application (en plus du drapeau « injected » de Windows).
+    const INJECT_MAGIC: usize = 0x5252_5354;
+
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, SetWindowsHookExW,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, SendInput,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    /// Fabrique et injecte un événement clavier (code scan uniquement, comme un vrai clavier).
+    pub fn inject(scan: u16, extended: bool, down: bool) {
+        let mut flags: u32 = KEYEVENTF_SCANCODE;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let mut input: INPUT = unsafe { std::mem::zeroed() };
+        input.r#type = INPUT_KEYBOARD;
+        input.Anonymous.ki = KEYBDINPUT {
+            wVk: 0,
+            wScan: scan,
+            dwFlags: flags,
+            time: 0,
+            dwExtraInfo: INJECT_MAGIC,
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
@@ -133,16 +252,72 @@ mod hook {
                 _ => None,
             };
             if let Some(down) = down {
-                // Lecture seule : on ne bloque jamais la touche, on recopie juste l'événement.
                 let kb = unsafe { *(lparam as *const KBDLLHOOKSTRUCT) };
                 let flags = kb.flags;
-                if let Some(tx) = KEY_TX.get() {
-                    if let Ok(tx) = tx.lock() {
-                        let _ = tx.send(KeyEvent {
-                            scan: kb.scanCode,
-                            extended: (flags & LLKHF_EXTENDED) != 0,
-                            down: down && (flags & LLKHF_UP) == 0,
-                        });
+                // Événements fabriqués par l'application (Snap Tap, macros) : on les laisse passer
+                // sans les réinterpréter (sinon boucle infinie).
+                if (flags & LLKHF_INJECTED) == 0 {
+                    let scan = kb.scanCode;
+                    let extended = (flags & LLKHF_EXTENDED) != 0;
+                    let recording = RECORDING.load(Ordering::Relaxed);
+                    let ev = if recording {
+                        // Pendant un enregistrement : seuls les vrais appuis / relâchements comptent.
+                        if let Ok(mut rec) = REC_DOWN.lock() {
+                            let slot = if extended { 32 + (scan & 31) as usize } else { (scan & 31) as usize };
+                            let was = rec[slot];
+                            if down && was {
+                                None // répétition automatique : ignorée
+                            } else {
+                                rec[slot] = down;
+                                Some(KeyEvent { scan, extended, down, vk: kb.vkCode as u16, injected: false })
+                            }
+                        } else {
+                            Some(KeyEvent { scan, extended, down, vk: kb.vkCode as u16, injected: false })
+                        }
+                    } else {
+                        Some(KeyEvent { scan, extended, down, vk: kb.vkCode as u16, injected: false })
+                    };
+                    if let Some(ev) = ev {
+                        if let Some(tx) = KEY_TX.get() {
+                            if let Ok(tx) = tx.lock() {
+                                let _ = tx.send(ev);
+                            }
+                        }
+                    }
+                    if recording {
+                        // Les touches ne doivent pas s'écrire dans la fenêtre active pendant l'enregistrement.
+                        return 1;
+                    }
+                    // Raccourci de lecture d'une macro : avalé pour ne pas fuir vers l'application active.
+                    let mask = HOTKEY_MASK.load(Ordering::Relaxed);
+                    if mask != 0 && !extended {
+                        if let Some(i) = HOTKEYS.iter().position(|(s, _)| *s == scan as u16) {
+                            if mask & (1 << i) != 0 {
+                                return 1;
+                            }
+                        }
+                    }
+                    // Snap Tap : touches opposées (positions physiques A / D).
+                    if SNAP_ON.load(Ordering::Relaxed) && !extended {
+                        let idx = if scan == SNAP_SCANS[0] as u32 {
+                            Some(0usize)
+                        } else if scan == SNAP_SCANS[1] as u32 {
+                            Some(1usize)
+                        } else {
+                            None
+                        };
+                        if let Some(idx) = idx {
+                            if let Ok(mut st) = SNAP.lock() {
+                                match st.on_key(idx, down) {
+                                    SnapAction::Pass => {}
+                                    SnapAction::Swallow => return 1,
+                                    SnapAction::ReleaseOther(other) => {
+                                        // Relâche l'autre touche avant de laisser passer le nouvel appui.
+                                        inject(SNAP_SCANS[other], false, false);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -168,7 +343,27 @@ mod hook {
         if let Ok(mut slot) = KEY_RX.lock() {
             *slot = Some(rx);
         }
-        let _ = thread::Builder::new().name("razer-lite-clavier".into()).spawn(hook_thread);
+        let _ = thread::Builder::new().name("razer-rust-clavier".into()).spawn(hook_thread);
+    }
+
+    pub fn set_snap(on: bool) {
+        SNAP_ON.store(on, Ordering::Relaxed);
+        if let Ok(mut st) = SNAP.lock() {
+            st.reset();
+        }
+    }
+
+    pub fn set_recording(on: bool) {
+        if on {
+            if let Ok(mut rec) = REC_DOWN.lock() {
+                *rec = [false; 64];
+            }
+        }
+        RECORDING.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_hotkeys(mask: u8) {
+        HOTKEY_MASK.store(mask, Ordering::Relaxed);
     }
 }
 
@@ -197,31 +392,73 @@ pub fn hook_installed() -> bool {
     }
 }
 
+/// Active ou coupe le Snap Tap logiciel.
+pub fn set_snap_tap(on: bool) {
+    #[cfg(windows)]
+    hook::set_snap(on);
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+/// Active ou coupe l'enregistrement de macro (les touches sont alors avalées).
+pub fn set_recording(on: bool) {
+    #[cfg(windows)]
+    hook::set_recording(on);
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+/// Raccourcis de lecture de macros à avaler (masque : bit i = HOTKEYS[i], 0 = aucun).
+pub fn set_macro_hotkeys(mask: u8) {
+    #[cfg(windows)]
+    hook::set_hotkeys(mask);
+    #[cfg(not(windows))]
+    let _ = mask;
+}
+
+/// Injecte un événement clavier (lecture d'une macro).
+pub fn inject_key(scan: u16, extended: bool, down: bool) {
+    #[cfg(windows)]
+    hook::inject(scan, extended, down);
+    #[cfg(not(windows))]
+    let _ = (scan, extended, down);
+}
+
 // ---- Session réactive ----
 
 /// Gain d'intensité par nouvel appui : 3 appuis rapprochés suffisent à atteindre 100 %.
-const PRESS_GAIN: f32 = 0.34;
+const PRESS_GAIN: f32 = 0.40;
 /// Montée par seconde quand la touche reste enfoncée.
-const HOLD_RATE: f32 = 0.8;
+const HOLD_RATE: f32 = 0.9;
 /// Retombée par seconde après relâchement.
-const DECAY_RATE: f32 = 0.85;
+const DECAY_RATE: f32 = 0.8;
 /// Seuil en dessous duquel une touche ne diffuse pas de halo.
-const HALO_THRESHOLD: f32 = 0.15;
+const HALO_THRESHOLD: f32 = 0.08;
 
-/// Voisinage du halo : (déplacement ligne, déplacement colonne, poids à 100 %).
-const HALO_KERNEL: [(i32, i32, f32); 12] = [
-    (-1, 0, 0.36),
-    (1, 0, 0.36),
-    (0, -1, 0.36),
-    (0, 1, 0.36),
-    (-1, -1, 0.16),
-    (-1, 1, 0.16),
-    (1, -1, 0.16),
-    (1, 1, 0.16),
-    (-2, 0, 0.09),
-    (2, 0, 0.09),
-    (0, -2, 0.09),
-    (0, 2, 0.09),
+/// Voisinage de la heatmap : (déplacement ligne, déplacement colonne, poids à 100 %).
+/// Les touches voisines (côté, diagonale, puis deux pas) s'allument d'autant plus que la
+/// touche frappée est chaude.
+const HALO_KERNEL: [(i32, i32, f32); 20] = [
+    (-1, 0, 0.50),
+    (1, 0, 0.50),
+    (0, -1, 0.50),
+    (0, 1, 0.50),
+    (-1, -1, 0.24),
+    (-1, 1, 0.24),
+    (1, -1, 0.24),
+    (1, 1, 0.24),
+    (-2, 0, 0.16),
+    (2, 0, 0.16),
+    (0, -2, 0.16),
+    (0, 2, 0.16),
+    (-2, -1, 0.07),
+    (-2, 1, 0.07),
+    (2, -1, 0.07),
+    (2, 1, 0.07),
+    (-1, -2, 0.07),
+    (-1, 2, 0.07),
+    (1, -2, 0.07),
+    (1, 2, 0.07),
 ];
 
 #[derive(Clone, Copy)]
@@ -229,7 +466,7 @@ struct Cell {
     held: bool,
     /// Intensité 0..1 de la touche elle-même.
     level: f32,
-    /// Couleur de base (0..1), tirée au premier appui et conservée tant que la touche reste allumée.
+    /// Couleur de base (0..1), tirée au premier appui (aléatoire ou fixe) et gardée tant que la touche reste allumée.
     color: (f32, f32, f32),
 }
 
@@ -268,9 +505,12 @@ impl Reactive {
         ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    /// Un appui : +0,34 d'intensité (spam → 100 %), nouvelle couleur si la touche était éteinte.
-    /// Un relâchement : la touche retombe doucement.
-    pub fn on_key(&mut self, ev: KeyEvent) {
+    /// Un appui : +0,40 d'intensité (spam → 100 %), nouvelle couleur si la touche était éteinte
+    /// (teinte aléatoire, ou couleur fixe choisie). Un relâchement : la touche retombe doucement.
+    pub fn on_key(&mut self, ev: KeyEvent, tune: ReactiveTune) {
+        if ev.injected {
+            return;
+        }
         let Some((r, c)) = cell_of(ev.scan, ev.extended) else { return };
         if ev.down {
             if self.cells[r * COLS + c].held {
@@ -278,10 +518,14 @@ impl Reactive {
             }
             // Nouvelle couleur seulement si la touche n'est plus allumée (le halo garde la même teinte).
             if self.cells[r * COLS + c].level <= 0.03 {
-                let hue = self.next_unit();
-                // Légère variation de saturation pour que deux appuis ne se ressemblent jamais.
-                let sat = 0.72 + 0.28 * self.next_unit();
-                self.cells[r * COLS + c].color = hsv_to_rgb(hue, sat, 1.0);
+                self.cells[r * COLS + c].color = if tune.random {
+                    let hue = self.next_unit();
+                    // Légère variation de saturation pour que deux appuis ne se ressemblent jamais.
+                    let sat = 0.72 + 0.28 * self.next_unit();
+                    hsv_to_rgb(hue, sat, 1.0)
+                } else {
+                    tune.fixed_color()
+                };
             }
             let cell = &mut self.cells[r * COLS + c];
             cell.held = true;
@@ -311,7 +555,7 @@ impl Reactive {
             }
         }
 
-        // 2) Rendu : couleur propre de la touche + halo additif des voisines allumées.
+        // 2) Rendu : couleur propre de la touche + heatmap additive des voisines allumées.
         let mut out = [[(0.0f32, 0.0f32, 0.0f32); COLS]; ROWS];
         for r in 0..ROWS {
             for c in 0..COLS {
@@ -329,9 +573,9 @@ impl Reactive {
                     if src.level <= HALO_THRESHOLD {
                         continue;
                     }
-                    // Courbe : sous 15 % rien, puis montée progressive jusqu'à 100 %.
+                    // Courbe : sous 8 % rien, puis montée régulière jusqu'à 100 % (la chaleur gagne les voisines).
                     let t = (src.level - HALO_THRESHOLD) / (1.0 - HALO_THRESHOLD);
-                    let strength = t.powf(1.15) * bloom;
+                    let strength = t * bloom;
                     for &(dr, dc, w) in HALO_KERNEL.iter() {
                         let nr = r as i32 + dr;
                         let nc = c as i32 + dc;
@@ -395,8 +639,16 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
 mod tests {
     use super::*;
 
+    fn key(scan: u32, extended: bool, down: bool) -> KeyEvent {
+        KeyEvent { scan, extended, down, vk: 0, injected: false }
+    }
+
+    fn luma(rgb: (u8, u8, u8)) -> u32 {
+        rgb.0 as u32 + rgb.1 as u32 + rgb.2 as u32
+    }
+
     #[test]
-    fn azerty_scancodes() {
+    fn scancodes_physiques() {
         // Code scan physique (set 1), pas la lettre imprimée : 0x10 est la position du « Q » QWERTY,
         // qui porte la lettre « A » sur un clavier AZERTY (matrice ligne 1, col 2).
         assert_eq!(cell_of(0x10, false), Some((1, 2)));
@@ -411,24 +663,100 @@ mod tests {
     }
 
     #[test]
-    fn spam_and_bloom() {
+    fn heatmap_qui_monte_avec_les_appuis() {
         let mut r = Reactive::new();
         let t0 = Instant::now();
-        let press = KeyEvent { scan: 0x1E, extended: false, down: true };
-        let release = KeyEvent { scan: 0x1E, extended: false, down: false };
+        let press = key(0x1E, false, true);
+        let release = key(0x1E, false, false);
+        let tune = ReactiveTune { speed: 2, bloom: 80, random: true, rgb: (0x44, 0xD6, 0x2C) };
         let mut frame = [[(0, 0, 0); COLS]; ROWS];
+        let mut neighbour_after_1 = 0;
         for i in 0..3 {
-            r.on_key(press);
-            frame = r.tick(t0 + Duration::from_millis(40 * (i * 2 + 1)), ReactiveTune { speed: 2, bloom: 80 }).unwrap();
-            r.on_key(release);
-            frame = r.tick(t0 + Duration::from_millis(40 * (i * 2 + 2)), ReactiveTune { speed: 2, bloom: 80 }).unwrap();
+            r.on_key(press, tune);
+            frame = r.tick(t0 + Duration::from_millis(40 * (i * 2 + 1)), tune).unwrap();
+            r.on_key(release, tune);
+            frame = r.tick(t0 + Duration::from_millis(40 * (i * 2 + 2)), tune).unwrap();
+            if i == 0 {
+                neighbour_after_1 = luma(frame[2][3]);
+            }
         }
-        // Après 3 appuis, la touche A (2,2) est à 100 % moins une petite retombée.
-        assert!(frame[2][2].0 > 200 || frame[2][2].1 > 200 || frame[2][2].2 > 200);
-        // Le voisin droit (2,3) reçoit un peu de lumière (halo).
-        let n = frame[2][3];
-        assert!(n.0 > 10 || n.1 > 10 || n.2 > 10);
+        // Après 3 appuis, la touche (2,2) est quasi à 100 %.
+        assert!(luma(frame[2][2]) > 380, "touche pressée trop sombre : {:?}", frame[2][2]);
+        // La voisine directe (2,3) s'allume et devient plus lumineuse à mesure qu'on martèle.
+        let neighbour_after_3 = luma(frame[2][3]);
+        assert!(neighbour_after_1 > 20, "halo absent après 1 appui ({neighbour_after_1})");
+        assert!(neighbour_after_3 > neighbour_after_1, "halo non croissant ({neighbour_after_1} -> {neighbour_after_3})");
+        // La diagonale (3,3) et le deuxième pas (2,4) reçoivent aussi de la lumière.
+        assert!(luma(frame[3][3]) > 10, "diagonale éteinte");
+        assert!(luma(frame[2][4]) > 10, "deuxième pas éteint");
         // Une touche éloignée reste éteinte.
         assert_eq!(frame[0][14], (0, 0, 0));
+        // Tout finit par s'éteindre : la touche frappée, puis ses voisines.
+        let mut off_at = None;
+        for k in 0..60 {
+            if let Some(f) = r.tick(t0 + Duration::from_millis(700 + 100 * k), tune) {
+                if f[2][2] == (0, 0, 0) && luma(f[2][3]) == 0 && luma(f[3][3]) == 0 {
+                    off_at = Some(k);
+                    break;
+                }
+            }
+        }
+        assert!(off_at.is_some(), "la touche et ses voisines ne s'éteignent pas");
+        // Une fois tout éteint, plus aucune image n'est envoyée (rien à changer).
+        assert!(r.tick(t0 + Duration::from_secs(30), tune).is_none());
+    }
+
+    #[test]
+    fn couleurs_aleatoires_ou_fixes() {
+        let t0 = Instant::now();
+        let press = key(0x1E, false, true);
+        // Couleur fixe : la touche prend exactement la couleur demandée.
+        let fixed = ReactiveTune { speed: 2, bloom: 0, random: false, rgb: (0xFF, 0x00, 0x80) };
+        let mut r = Reactive::new();
+        r.on_key(press, fixed);
+        let mut f = r.tick(t0, fixed).unwrap();
+        // À l'appui, la touche démarre à 40 % de sa couleur (elle monte ensuite tant qu'on la tient).
+        assert_eq!(f[2][2], (102, 0, 51));
+        for k in 1..10 {
+            if let Some(next) = r.tick(t0 + Duration::from_millis(250 * k), fixed) {
+                f = next;
+            }
+        }
+        // Touche maintenue : elle atteint exactement la couleur fixe demandée.
+        assert_eq!(f[2][2], (0xFF, 0x00, 0x80));
+        // Couleurs aléatoires : deux appuis successifs sur deux touches n'ont pas la même teinte.
+        let random = ReactiveTune { speed: 2, bloom: 0, random: true, rgb: (255, 255, 255) };
+        let mut r = Reactive::new();
+        r.on_key(press, random);
+        r.on_key(key(0x20, false, true), random);
+        let f = r.tick(t0, random).unwrap();
+        let (a, b) = (f[2][2], f[2][4]);
+        assert_ne!(a, b, "deux touches devraient avoir des teintes différentes");
+        assert_ne!(a, (255, 255, 255), "la couleur devrait être aléatoire, pas la couleur fixe");
+    }
+
+    #[test]
+    fn snap_tap_dernier_appui_prioritaire() {
+        let mut s = SnapState::default();
+        // A enfoncé : passe.
+        assert_eq!(s.on_key(0, true), SnapAction::Pass);
+        // D enfoncé pendant que A est tenu : D passe, A est relâché.
+        assert_eq!(s.on_key(1, true), SnapAction::ReleaseOther(0));
+        // Répétition de D : passe (D reste la touche active).
+        assert_eq!(s.on_key(1, true), SnapAction::Pass);
+        // Relâchement physique de A (déjà relâché) : avalé.
+        assert_eq!(s.on_key(0, false), SnapAction::Swallow);
+        // A ré-appuyé pendant que D est tenu : A passe, D est relâché.
+        assert_eq!(s.on_key(0, true), SnapAction::ReleaseOther(1));
+        // Relâchement de D : avalé ; relâchement de A : passe.
+        assert_eq!(s.on_key(1, false), SnapAction::Swallow);
+        assert_eq!(s.on_key(0, false), SnapAction::Pass);
+        // État revenu au repos.
+        assert_eq!(s, SnapState::default());
+        // Deux touches jamais tenues en même temps : rien n'est avalé.
+        assert_eq!(s.on_key(0, true), SnapAction::Pass);
+        assert_eq!(s.on_key(0, false), SnapAction::Pass);
+        assert_eq!(s.on_key(1, true), SnapAction::Pass);
+        assert_eq!(s.on_key(1, false), SnapAction::Pass);
     }
 }

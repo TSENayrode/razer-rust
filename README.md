@@ -1,65 +1,122 @@
-# Razer Lite
+<p align="center"><img src="artifacts/icone.png" width="112" alt="Icône de Razer-Rust"></p>
+
+# Razer-Rust
 
 **Contrôle léger de vos périphériques Razer, sans Synapse.** Interface sombre néon verte, en français, pensée pour être simple : tout ce qui compte tient dans une seule fenêtre.
 
 ![Aperçu — souris](artifacts/ui-mouse.png)
 
-## Ce que fait Razer Lite
+## Ce que fait Razer-Rust
 
 | Appareil | Réglages |
 |---|---|
-| **Razer Basilisk V3 X HyperSpeed** (souris sans fil, PID `00B9`) | Batterie et état de charge, sensibilité DPI et étages, taux de sondage, éclairage RGB (Fixe, Respiration, Spectre, Vague, Réactif, Éteint), boutons (couche normale et HyperShift), gâchette multifonction du pouce, luminosité |
-| **Razer Huntsman Mini** (clavier 60 %, PID `0257`) | Éclairage RGB (6 effets), couleur, vitesse, luminosité, **Réactif logiciel** avec aperçu en direct |
-| **Casque & micro** | Volume et sourdine des périphériques audio par défaut de Windows |
+| **Razer Basilisk V3 X HyperSpeed** (souris sans fil, PID `00B9`) | Batterie et état de charge, sensibilité DPI et **étages DPI** (dans l'onglet Sensibilité), taux de sondage, éclairage RGB (Fixe, Respiration, Spectre, Vague, Réactif, Éteint), boutons (couche normale et couche HyperShift), gâchette multifonction du pouce, luminosité |
+| **Razer Huntsman Mini** (clavier 60 %, PID `0257`) | Éclairage RGB (6 effets), couleur, vitesse, luminosité, **Réactif logiciel** avec aperçu en direct, **Snap Tap logiciel**, profils |
+| **Snap Tap** | Dernier appui prioritaire entre les deux touches opposées (positions physiques **A / D** du clavier, quelle que soit la langue du clavier) |
+| **Macros** | Enregistrement d'une suite de touches avec ses délais, lecture fidèle depuis l'application ou par un **raccourci global F6–F12** |
+| **Casque & micro** | Volume et sourdine des périphériques audio par défaut de Windows (voir la limite honnête plus bas) |
+| **Produits Razer détectés** | Tout autre produit Razer branché est reconnu automatiquement et listé avec un **schéma vectoriel générique** |
 | **Profils** | Enregistrement des réglages complets de chaque appareil, application en un clic, ré-application automatique du dernier profil au démarrage |
 
-### Vos appareils en photo
+### Vos appareils en image
 
 - La carte **VOTRE SOURIS** affiche la **photo réelle** de la Basilisk V3 X HyperSpeed, détourée, avec 8 repères numérotés interactifs : survolez un repère (ou un réglage plus bas) pour voir la zone correspondante s'allumer.
-- La carte **VOTRE CLAVIER** affiche la **photo réelle** du Huntsman Mini, avec les **lettres AZERTY superposées** aux touches et, quand le réactif logiciel est actif, l'**aperçu en direct** de l'éclairage envoyé au clavier (chaque touche prend sa couleur, les voisines reçoivent le halo).
+- La carte **VOTRE CLAVIER** affiche la **photo réelle** du Huntsman Mini, avec les **lettres de la disposition réelle de votre PC** (AZERTY, QWERTY, QWERTZ…) superposées aux touches et, quand un éclairage ou le réactif est actif, l'**aperçu en direct** de ce qui est envoyé au clavier.
 - Les photos sont **intégrées à l'exécutable** : aucune image externe, aucun téléchargement, aucun dossier `assets` à transporter.
-- Pour un autre produit Razer (PID inconnu), l'application reprend automatiquement ses **schémas vectoriels** (dégradés, reflets, ombres).
+- Pour un autre produit Razer (PID inconnu), l'application dessine un **schéma vectoriel générique** (souris, clavier ou autre) au lieu d'une photo.
 
-![Aperçu — clavier](artifacts/ui-keyboard.png)
-![Aperçu — réactif en direct](artifacts/reactive.png)
+![Aperçu — clavier, réactif et Snap Tap](artifacts/ui-keyboard.png)
 
 ### Réactif logiciel (clavier)
 
-Chaque appui allume la touche pressée d'une couleur vive (une teinte différente à chaque nouvel appui) ; marteler une touche fait monter la luminosité jusqu'à 100 % et diffuse un halo sur les touches voisines, puis tout s'éteint en douceur. La frappe n'est jamais bloquée ni modifiée (le clavier est simplement éclairé par l'application). Réglages : **Vitesse** (Douce → Vive) et **Halo sur les voisines** (0 → 100 %).
+Chaque appui allume la touche pressée d'une couleur vive ; **marteler une touche fait monter la luminosité jusqu'à 100 %** et **diffuse sa couleur sur les touches voisines comme une heatmap** (propagation croissante jusqu'à deux touches de distance), puis tout s'éteint en douceur. La frappe n'est jamais bloquée ni modifiée : le clavier est simplement éclairé par l'application, et le rendu est envoyé au clavier **uniquement quand l'image change** (aucune écriture au repos).
 
-> Snap Tap et les macros sont indiqués **« Bientôt »** dans l'application : le Huntsman Mini ne gère pas le Snap Tap dans son firmware, il faudra une émulation logicielle.
+- **Couleurs aléatoires à chaque appui** (case cochée par défaut) : chaque touche frappée reçoit une nouvelle teinte, et le halo reprend la couleur de la touche.
+- **Ou couleur fixe** : décochez la case puis choisissez une couleur (pastilles ou sélecteur).
+- Réglages : **Vitesse** (Douce → Vive) et **Halo sur les voisines** (0 → 100 %).
+- Les touches sont repérées par leur **code physique** (pas par la lettre imprimée) : le rendu est le même sur tous les claviers, et les lettres affichées dans le schéma sont celles de la disposition Windows de votre PC.
+- Le réactif remplace l'effet d'éclairage choisi pendant son activation et le restaure quand on le désactive. Les appuis sont lus par un crochet clavier Windows (`WH_KEYBOARD_LL`), actif uniquement pendant que Razer-Rust est ouvert.
+
+### Snap Tap logiciel
+
+Le Snap Tap rend la **dernière des deux touches opposées** (positions physiques A / D, quel que soit le langage du clavier) immédiatement prioritaire : quand les deux sont tenues, relâcher la première ne coupe plus le déplacement. Le firmware du Huntsman Mini ne gère pas le Snap Tap : Razer-Rust l'**émule par logiciel** dans le même crochet clavier. Seules ces deux touches sont concernées et la frappe normale n'est pas modifiée ; le Snap Tap est désactivé à chaque démarrage.
+
+### Macros
+
+- Donnez un **nom** à la macro, choisissez éventuellement un **raccourci de lecture** (F6 à F12, ou « Sans raccourci »), puis cliquez sur **Commencer l'enregistrement**.
+- Pendant l'enregistrement, les touches sont avalées : rien ne s'écrit dans les autres fenêtres. La souris reste utilisable pour cliquer sur « Arrêter » ou « Abandonner ».
+- Garde-fous : **60 secondes** ou **600 événements** maximum (l'enregistrement s'arrête et s'enregistre tout seul).
+- Une macro se rejoue d'un clic ou par son raccourci **où que vous soyez** (la touche du raccourci est réservée à la macro et n'est pas transmise à l'application active). Un raccourci n'appartient qu'à une seule macro.
+- Les macros sont stockées dans `%APPDATA%\RazerRust\macros.json` (fichier lisible, une macro par entrée).
+
+![Aperçu — macros](artifacts/macros.png)
+
+### Casque & micro
+
+L'onglet **Casque & micro** pilote le volume et la sourdine du casque et du micro **par défaut de Windows**, quel que soit le modèle.
+
+**Limite honnête** : Windows n'offre pas d'API générique pour régler les basses ou l'égaliseur d'un casque — cela dépend du pilote et de l'application du fabricant. Razer-Rust ne propose donc **pas de faux égaliseur** : la carte l'explique et un bouton **« Ouvrir les réglages audio de Windows »** ouvre `control.exe mmsys.cpl`. Pour les basses et l'égaliseur, utilisez Realtek Audio Console (ou l'application de votre casque).
+
+### Produits Razer détectés
+
+Tout produit Razer branché qui expose l'interface de contrôle (feature report de 91 octets) est **détecté automatiquement** : son type (souris, clavier, autre), son nom et les fonctions auxquelles il répond sont sondés une seule fois, puis il apparaît dans la barre latérale. Il reste utilisable avec un **schéma vectoriel générique** et les réglages reconnus (batterie, DPI et étages, taux de sondage, luminosité). Les modèles non détaillés n'ont ni photo ni plan des boutons : seules les fonctions réellement reconnues sont affichées.
 
 ## Installation
 
 ### Installateur (recommandé)
 
-Téléchargez `razer-lite-<version>-setup.exe` dans la dernière [Release](../../releases/latest), lancez-le et suivez l'assistant. Il installe Razer Lite dans `Program Files`, crée un raccourci dans le menu Démarrer (et sur le Bureau si vous cochez l'option) et ajoute un désinstalleur.
+Téléchargez `razer-rust-<version>-setup.exe` dans la dernière [Release](../../releases/latest), lancez-le et suivez l'assistant. Il installe Razer-Rust dans `Program Files`, crée un raccourci dans le menu Démarrer (et sur le Bureau si vous cochez l'option) et ajoute un désinstalleur. Une installation existante de l'ancien nom « Razer Lite » est **mise à jour proprement** (même identifiant d'application, l'ancien `razer-lite.exe` est retiré).
 
 ### Version portable
 
-Téléchargez `razer-lite-<version>-portable.zip`, décompressez-le où vous voulez et lancez `razer-lite.exe`. Aucune installation, aucune dépendance.
+Téléchargez `razer-rust-<version>-portable.zip`, décompressez-le où vous voulez et lancez `razer-rust.exe` (avec `icone.png` et `LISEZMOI.txt`). Aucune installation, aucune dépendance.
 
 ## Mise à jour depuis l'application
 
-Au démarrage, Razer Lite interroge en arrière-plan la dernière Release publiée sur ce dépôt (sans jamais bloquer l'interface). Si une version plus récente existe, un bouton **« Mise à jour vX.Y.Z disponible · Installer maintenant »** apparaît en bas de la barre latérale : un clic télécharge l'installateur et le lance (l'installateur ferme l'application en cours, remplace l'exécutable et redémarre la nouvelle version).
+Au démarrage, Razer-Rust interroge en arrière-plan la dernière Release publiée sur ce dépôt (sans jamais bloquer l'interface). Si une version plus récente existe, un bouton **« Mise à jour vX.Y.Z disponible · Installer maintenant »** apparaît en bas de la barre latérale : un clic télécharge l'installateur et le lance (l'installateur ferme l'application en cours, remplace l'exécutable et redémarre la nouvelle version).
 
 En ligne de commande :
 
 ```powershell
-razer-lite.exe --check-update            # affiche la dernière version publiée et si une mise à jour est disponible
-razer-lite.exe --check-update --download # télécharge en plus le fichier dans %LOCALAPPDATA%\RazerLite\updates
+razer-rust.exe --check-update            # affiche la dernière version publiée et si une mise à jour est disponible
+razer-rust.exe --check-update --download # télécharge en plus le fichier dans %LOCALAPPDATA%\RazerRust\updates
 ```
 
 ## Commandes
 
 | Commande | Rôle |
 |---|---|
-| `razer-lite.exe` | Interface graphique |
-| `razer-lite.exe --probe` | Diagnostic en lecture seule dans la console : interfaces HID, mode, batterie, DPI, étages, taux de sondage, boutons, luminosité, audio Windows |
-| `razer-lite.exe --selftest` | Test de bout en bout du moteur (lectures puis écritures neutres) |
-| `razer-lite.exe --check-update` | Vérifie la dernière Release GitHub (ajoutez `--download` pour récupérer le fichier) |
+| `razer-rust.exe` | Interface graphique |
+| `razer-rust.exe --probe` | Diagnostic en lecture seule dans la console : interfaces HID, mode, batterie, DPI, étages, taux de sondage, boutons, luminosité, audio Windows, emplacements des profils et macros |
+| `razer-rust.exe --selftest` | Test de bout en bout du moteur (lectures puis écritures neutres) |
+| `razer-rust.exe --check-update` | Vérifie la dernière Release GitHub (ajoutez `--download` pour récupérer le fichier) |
 
-Variable d'environnement : `RAZER_LITE_SELECT=00b9` (ou `0257`, ou `casque`) choisit l'appareil affiché au démarrage ; `RAZER_LITE_SCHEMA=1` force les schémas vectoriels à la place des photos.
+Variables d'environnement (les noms `RAZER_LITE_*` sont conservés pour la compatibilité) :
+
+| Variable | Effet |
+|---|---|
+| `RAZER_LITE_SELECT=00b9` (ou `0257`, `casque`, `macros`) | Appareil affiché au démarrage |
+| `RAZER_LITE_SCHEMA=1` | Force les schémas vectoriels à la place des photos |
+
+## Vos données
+
+| Contenu | Emplacement |
+|---|---|
+| Profils (un fichier JSON par appareil) | `%APPDATA%\RazerRust\profiles\<pid>.json` |
+| Macros | `%APPDATA%\RazerRust\macros.json` |
+| Fichier de mise à jour téléchargé | `%LOCALAPPDATA%\RazerRust\updates` |
+
+Au tout premier lancement, si `%APPDATA%\RazerRust` n'existe pas encore, le dossier de l'ancien nom (`%APPDATA%\RazerLite`) est repris automatiquement une seule fois. Les réglages matériels (DPI, éclairage, boutons, réactif, Snap Tap) restent dans l'appareil ; seuls les profils et les macros sont enregistrés par Razer-Rust.
+
+## Icône
+
+L'icône de Razer-Rust (tuile sombre arrondie, touche en relief et éclair vert néon `#44D62C`) est **dessinée par calcul**, sans aucune dépendance :
+
+```powershell
+node tools/make-icon.mjs   # régénère assets/icon.png (256 px) et assets/icon.ico (16 à 256 px)
+```
+
+Elle est utilisée partout : icône de la **fenêtre** (`assets/icon.png`, via `with_icon`), icône de l'**exécutable** (incorporée à la compilation par `build.rs` : `windres` avec la toolchain GNU, `rc.exe` avec MSVC ; si l'outil manque, la compilation continue avec un avertissement et sans icône de ressource) et icône de l'**installateur** (`SetupIconFile`).
 
 ## Publier une nouvelle version (GitHub Actions)
 
@@ -76,7 +133,7 @@ Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) con
    git push origin vX.Y.Z
    ```
 
-3. L'onglet **Actions** du dépôt compile (release), lance les tests, crée `razer-lite-X.Y.Z-portable.zip` et `razer-lite-X.Y.Z-setup.exe` (Inno Setup) puis publie la Release `vX.Y.Z`. Le workflow vérifie que le tag correspond bien à la version de `Cargo.toml`.
+3. L'onglet **Actions** du dépôt compile (release), lance les tests, crée `razer-rust-X.Y.Z-portable.zip` et `razer-rust-X.Y.Z-setup.exe` (Inno Setup) puis publie la Release `vX.Y.Z`. Le workflow vérifie que le tag correspond bien à la version de `Cargo.toml`.
 4. Les applications déjà installées proposent la mise à jour au prochain démarrage.
 
 Le workflow peut aussi être lancé à la main (onglet Actions → Release → Run workflow) en saisissant la version.
@@ -84,21 +141,31 @@ Le workflow peut aussi être lancé à la main (onglet Actions → Release → R
 ## Développement
 
 ```powershell
-cargo build --release     # exécutable dans target\release\razer-lite.exe
-cargo test --release      # tests (moteur réactif AZERTY, halos, comparaison de versions)
+cargo build --release     # exécutable dans target\release\razer-rust.exe
+cargo test --release      # tests (moteur réactif, heatmap, Snap Tap, dispositions, macros, versions)
 ```
 
-- **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, audio Core Audio, WinHTTP), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan.
+- **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, audio Core Audio, WinHTTP, crochet clavier), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,6 Mo.
 - `src/razer.rs` : protocole HID Razer (feature reports 91 octets, CRC XOR, 3 tentatives).
-- `src/worker.rs` : thread unique qui pilote les appareils, l'audio, le réactif et les profils ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
-- `src/reactive.rs` : moteur du réactif logiciel (crochet clavier `WH_KEYBOARD_LL` observateur, matrice 5 × 15, scancodes physiques AZERTY, halo, décroissance).
-- `src/app.rs` : interface egui, photos réelles et schémas vectoriels de secours.
+- `src/devices.rs` : registre des appareils (Basilisk et Huntsman gérés en détail) et découverte automatique des autres produits Razer.
+- `src/worker.rs` : thread unique qui pilote les appareils, l'audio, le réactif, le Snap Tap, les macros et les profils ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
+- `src/reactive.rs` : crochet clavier bas niveau (`WH_KEYBOARD_LL`) : moteur du réactif (matrice 5 × 15, codes scan physiques, heatmap, couleur aléatoire ou fixe), Snap Tap logiciel et lecture des raccourcis de macros. Le rendu n'est envoyé que lorsque l'image change.
+- `src/macros.rs` : stockage, enregistrement, lecture fidèle (codes scan, délais) et raccourcis F6–F12.
+- `src/layout.rs` : disposition réelle du clavier Windows (langue + touches), pour afficher les bonnes lettres sur le schéma.
+- `src/app.rs` : interface egui, photos réelles, schémas vectoriels génériques, cartes de réglages, macros, casque.
 - `src/update.rs` : vérification des Releases GitHub et téléchargement (WinHTTP).
-- `src/profiles.rs` : profils JSON dans `%APPDATA%\RazerLite\profiles`.
-- `assets/` : photos sources (`.png`/`.jpg`) et leurs pixels bruts (`.rgba`) incorporés à l'exécutable.
+- `src/profiles.rs` : profils JSON dans `%APPDATA%\RazerRust\profiles`, reprise unique de l'ancien dossier.
+- `src/audio.rs`, `src/hid.rs` : audio Core Audio (volume et sourdine des périphériques par défaut), énumération HID et noms de produits.
+- `build.rs`, `tools/make-icon.mjs`, `assets/icon.png`, `assets/icon.ico` : icône (génération, incorporation dans l'exécutable, fenêtre, installateur).
+- `installer/razer-rust.iss`, `.github/workflows/release.yml` : installateur Inno Setup et publication automatique.
 
 ## Crédits et limites
 
-- **Images produit © Razer**, utilisées uniquement pour illustrer vos appareils dans l'interface (Basilisk V3 X HyperSpeed, Huntsman Mini). Les repères numérotés, les lettres AZERTY superposées et l'aperçu en direct sont ajoutés par Razer Lite. Les visuels officiels du Huntsman Mini étant publiés en QWERTY, les lettres AZERTY sont redessinées par-dessus la photo.
-- Le « Casque & micro » pilote le volume et la sourdine des périphériques audio par défaut de Windows ; les basses et l'égaliseur ne sont pas pilotables via Core Audio (utilisez Realtek Audio Console ou `mmsys.cpl`).
+- **Images produit © Razer**, utilisées uniquement pour illustrer vos appareils dans l'interface (Basilisk V3 X HyperSpeed, Huntsman Mini). Elles sont intégrées à l'exécutable. Les repères numérotés, les lettres de votre disposition et l'aperçu en direct sont ajoutés par Razer-Rust. Les visuels officiels du Huntsman Mini étant publiés en QWERTY, les lettres sont redessinées par-dessus la photo selon la disposition de votre PC.
+- **Casque et égaliseur** : le volume et la sourdine sont pilotés via Core Audio ; les basses et l'égaliseur ne sont pas pilotables par une API Windows générique (voir « Casque & micro »).
+- **Snap Tap** : le firmware du Huntsman Mini ne le gère pas ; Razer-Rust l'émule par logiciel (positions physiques A / D uniquement) et doit donc rester ouvert.
+- **Produits Razer non détaillés** : détection automatique, schéma générique et fonctions reconnues uniquement (pas de photo ni de plan des boutons).
+- **Souris sans fil** : elle s'endort vite ; `--probe` peut alors répondre « délai dépassé » au premier essai.
+- **Réactif et macros** : les touches simulées par un programme (macro, outil d'automatisation) ne sont ni enregistrées ni comptées par le réactif ; seules les vraies frappes comptent.
+- Razer-Rust s'appelait **« Razer Lite »** jusqu'à la v0.2.0 : les profils et macros existants sont repris automatiquement, et le dépôt GitHub a été renommé (l'ancienne adresse redirige vers la nouvelle).
 - Projet personnel, sans affiliation avec Razer Inc.

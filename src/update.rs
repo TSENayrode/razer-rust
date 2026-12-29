@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 /// Dépôt GitHub qui héberge les Releases.
-pub const REPO: &str = "TSENayrode/razer-lite";
+pub const REPO: &str = "TSENayrode/razer-rust";
 /// Version de l'exécutable en cours d'exécution (lue dans Cargo.toml à la compilation).
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -82,7 +82,7 @@ mod http {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
         };
-        let agent = wide("razer-lite");
+        let agent = wide("razer-rust");
         let host_w = wide(host);
         let path_w = wide(path);
         let verb_w = wide("GET");
@@ -179,7 +179,7 @@ mod http {
 /// Requête GET HTTPS ; renvoie le code HTTP et le corps.
 fn http_get(url: &str, accept: &str, max: usize) -> Result<(u32, Vec<u8>), String> {
     let headers = format!(
-        "User-Agent: razer-lite/{CURRENT}\r\nAccept: {accept}\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
+        "User-Agent: razer-rust/{CURRENT}\r\nAccept: {accept}\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
     );
     #[cfg(windows)]
     {
@@ -239,7 +239,7 @@ pub fn download_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("RazerLite").join("updates")
+    base.join("RazerRust").join("updates")
 }
 
 /// Télécharge le fichier choisi de la Release dans [`download_dir`].
@@ -251,7 +251,7 @@ pub fn download(info: &ReleaseInfo) -> Result<PathBuf, String> {
     let safe: String = name
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or("razer-lite-update.exe")
+        .unwrap_or("razer-rust-update.exe")
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();

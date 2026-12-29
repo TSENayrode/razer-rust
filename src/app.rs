@@ -10,7 +10,9 @@ use eframe::egui::{
 };
 
 use crate::audio::AudioState;
-use crate::devices::{DeviceDef, DeviceKind, KNOWN};
+use crate::devices::{DeviceDef, DeviceKind};
+use crate::layout::{self, LayoutInfo};
+use crate::macros::{self, Macro};
 use crate::profiles::{self, ButtonCfg, Profile};
 use crate::razer::{ButtonMap, DpiStage, Effect};
 use crate::reactive::{Frame as LedFrame, ReactiveTune, COLS, ROWS};
@@ -18,6 +20,8 @@ use crate::worker::{ButtonSlot, Command, DeviceState, Event};
 
 /// Identifiant réservé du pseudo-appareil « Casque & micro » (audio Windows), hors appareils Razer.
 const HEADSET_ID: u16 = 0xFFFF;
+/// Identifiant réservé du pseudo-appareil « Macros » (raccourcis clavier), hors appareils Razer.
+const MACROS_ID: u16 = 0xFFFE;
 
 // ---- Photos réelles des appareils (incorporées dans l'exécutable, aucune image externe requise) ----
 // Souris : Basilisk V3 X HyperSpeed détourée (355 × 608, RGBA). Clavier : Huntsman Mini (840 × 301, RGBA).
@@ -269,9 +273,11 @@ struct Edit {
     color_dirty: bool,
     brightness: u8,
     bright_dirty: bool,
-    /// Mode réactif logiciel (clavier) : vitesse 1 à 4, halo 0 à 100 %.
+    /// Mode réactif logiciel (clavier) : vitesse 1 à 4, halo 0 à 100 %,
+    /// couleurs aléatoires à chaque appui ou couleur fixe (`color`).
     reactive_speed: u8,
     reactive_bloom: u8,
+    reactive_random: bool,
 }
 
 impl Edit {
@@ -293,11 +299,17 @@ impl Edit {
             bright_dirty: false,
             reactive_speed: 2,
             reactive_bloom: 60,
+            reactive_random: true,
         }
     }
 
     fn reactive_tune(&self) -> ReactiveTune {
-        ReactiveTune { speed: self.reactive_speed.clamp(1, 4), bloom: self.reactive_bloom.min(100) }
+        ReactiveTune {
+            speed: self.reactive_speed.clamp(1, 4),
+            bloom: self.reactive_bloom.min(100),
+            random: self.reactive_random,
+            rgb: (self.color[0], self.color[1], self.color[2]),
+        }
     }
 
     fn uses_color(&self) -> bool {
@@ -335,6 +347,8 @@ pub struct App {
     audio_dragging: [bool; 2],
     // -- Clavier : aperçu en direct de l'image réactive --
     live_frame: Option<LedFrame>,
+    // -- Snap Tap logiciel (dernier appui prioritaire entre A et D), désactivé au démarrage --
+    snap_tap: bool,
     // -- Souris : repère du schéma mis en évidence (survol d'une carte ou d'un repère) --
     hover_hotspot: Option<u8>,
     // -- Photos réelles (chargées une seule fois au démarrage) --
@@ -350,6 +364,13 @@ pub struct App {
     profile_names: Vec<String>,
     new_profile_name: String,
     confirm_delete: Option<String>,
+    // -- Macros clavier (pseudo-appareil « Macros ») --
+    macros: Vec<Macro>,
+    macro_recording: bool,
+    new_macro_name: String,
+    /// Raccourci choisi pour la macro en cours de création (0 = aucun, sinon F6–F12).
+    new_macro_hotkey: u16,
+    confirm_macro_delete: Option<String>,
 }
 
 impl App {
@@ -361,22 +382,27 @@ impl App {
         crate::worker::spawn(cmd_rx, event_tx, cc.egui_ctx.clone());
         let mut states = HashMap::new();
         let mut edits = HashMap::new();
-        for def in KNOWN.iter() {
+        for def in crate::devices::all() {
             states.insert(def.pid, DeviceState::initial(def));
             edits.insert(def.pid, Edit::new());
         }
         let selected = std::env::var("RAZER_LITE_SELECT")
             .ok()
             .and_then(|v| {
-                if v.trim().eq_ignore_ascii_case("casque") {
+                let v = v.trim();
+                if v.eq_ignore_ascii_case("casque") {
                     Some(HEADSET_ID)
+                } else if v.eq_ignore_ascii_case("macros") {
+                    Some(MACROS_ID)
                 } else {
-                    u16::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+                    u16::from_str_radix(v.trim_start_matches("0x"), 16).ok()
                 }
             })
-            .filter(|pid| *pid == HEADSET_ID || KNOWN.iter().any(|d| d.pid == *pid))
-            .unwrap_or(KNOWN[0].pid);
-        let profile_names = if selected == HEADSET_ID { Vec::new() } else { profiles::list(selected) };
+            .filter(|pid| {
+                *pid == HEADSET_ID || *pid == MACROS_ID || crate::devices::all().iter().any(|d| d.pid == *pid)
+            })
+            .unwrap_or(crate::devices::BASILISK.pid);
+        let profile_names = if selected == HEADSET_ID || selected == MACROS_ID { Vec::new() } else { profiles::list(selected) };
         // Vérification de mise à jour en arrière-plan : n'a jamais bloqué le démarrage.
         let (upd_tx, upd_rx) = std::sync::mpsc::channel();
         let upd_ctx = cc.egui_ctx.clone();
@@ -398,6 +424,7 @@ impl App {
             audio_mute: [false, false],
             audio_dragging: [false, false],
             live_frame: None,
+            snap_tap: false,
             hover_hotspot: None,
             tex_mouse: Some(cc.egui_ctx.load_texture("photo_souris", egui::ColorImage::from_rgba_unmultiplied([MOUSE_IMG_W, MOUSE_IMG_H], MOUSE_IMG_RGBA), TextureOptions::LINEAR)),
             tex_kb: Some(cc.egui_ctx.load_texture("photo_clavier", egui::ColorImage::from_rgba_unmultiplied([KB_IMG_W, KB_IMG_H], KB_IMG_RGBA), TextureOptions::LINEAR)),
@@ -408,6 +435,11 @@ impl App {
             profile_names,
             new_profile_name: String::new(),
             confirm_delete: None,
+            macros: Vec::new(),
+            macro_recording: false,
+            new_macro_name: String::new(),
+            new_macro_hotkey: 0,
+            confirm_macro_delete: None,
         }
     }
 
@@ -420,7 +452,9 @@ impl App {
             match event {
                 Event::Presence(list) => self.present = list,
                 Event::Snapshot(state) => {
-                    if state.def.kind == DeviceKind::Keyboard && state.pid == crate::devices::HUNTSMAN.pid && !state.reactive {
+                    // Aperçu en direct : seulement quand un clavier joue le mode réactif.
+                    let keyboard_reactive = state.def.kind == DeviceKind::Keyboard && state.reactive;
+                    if !keyboard_reactive {
                         self.live_frame = None;
                     }
                     let edit = self.edits.entry(state.pid).or_insert_with(Edit::new);
@@ -464,6 +498,10 @@ impl App {
                         }
                     }
                     self.audio = Some(a);
+                }
+                Event::Macros(list) => self.macros = list,
+                Event::MacroRecording(on) => {
+                    self.macro_recording = on;
                 }
             }
         }
@@ -812,8 +850,9 @@ fn kb_geometry(r: usize, c: usize) -> Option<(f32, f32)> {
 
 /// Photo réelle du Huntsman Mini (mesures relevées sur l'image 1155 × 414) : la première touche
 /// commence à x = 16 px, une touche mesure 74,78 px, la rangée 0 est centrée à y = 66 px et les
-/// rangées sont espacées de 75 px. Les lettres AZERTY sont superposées aux touches de la photo.
-fn keyboard_photo(ui: &mut Ui, tex: &TextureHandle, frame: Option<&LedFrame>) {
+/// rangées sont espacées de 75 px. Les lettres de la disposition active du PC sont superposées aux
+/// touches de la photo (le clavier physique, lui, envoie toujours les mêmes codes de touches).
+fn keyboard_photo(ui: &mut Ui, tex: &TextureHandle, frame: Option<&LedFrame>, info: &LayoutInfo) {
     const PHOTO_W: f32 = 1155.0;
     const PHOTO_H: f32 = 414.0;
     const X0: f32 = 16.0;
@@ -861,7 +900,7 @@ fn keyboard_photo(ui: &mut Ui, tex: &TextureHandle, frame: Option<&LedFrame>) {
     let u1 = UNIT * s;
     for r in 0..ROWS {
         for c in 0..COLS {
-            let label = KB_LABELS[r][c];
+            let label = info.labels[r][c].as_str();
             if label.is_empty() {
                 continue;
             }
@@ -1034,7 +1073,8 @@ fn mouse_schema(ui: &mut Ui, prior: Option<u8>) -> Option<u8> {
 }
 
 /// Légende numérotée du schéma de la souris (le repère mis en évidence est en vert).
-fn mouse_legend(ui: &mut Ui, hot: Option<u8>) {
+/// `generic` : souris non détaillée, la phrase de bas de légende reste valable pour tous les modèles.
+fn mouse_legend(ui: &mut Ui, hot: Option<u8>, generic: bool) {
     ui.vertical(|ui| {
         // Largeur bornée : la phrase d'explication passe à la ligne au lieu d'élargir la carte.
         let w = (ui.available_width() - 6.0).clamp(220.0, 380.0);
@@ -1060,29 +1100,25 @@ fn mouse_legend(ui: &mut Ui, hot: Option<u8>) {
         }
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Les boutons 4, 5 et la gâchette sont sur le flanc gauche, sous le pouce. Survolez un réglage plus bas : son repère s'allume.")
-                .size(11.0)
-                .color(MUTED),
+            RichText::new(if generic {
+                "Libellés génériques : ce modèle n'est pas détaillé par Razer-Rust. Survolez un repère pour le retrouver dans la liste."
+            } else {
+                "Les boutons 4, 5 et la gâchette sont sur le flanc gauche, sous le pouce. Survolez un réglage plus bas : son repère s'allume."
+            })
+            .size(11.0)
+            .color(MUTED),
         );
     });
 }
-
-/// Disposition AZERTY du Huntsman Mini : 5 lignes × 15 LED (même matrice que le firmware).
-const KB_LABELS: [[&str; COLS]; ROWS] = [
-    ["", "Échap", "&", "é", "\"", "'", "(", "-", "è", "_", "ç", "à", ")", "=", "Retour"],
-    ["", "Tab", "A", "Z", "E", "R", "T", "Y", "U", "I", "O", "P", "^", "$", "*"],
-    ["", "Caps", "Q", "S", "D", "F", "G", "H", "J", "K", "L", "M", "ù", "²", "Entrée"],
-    ["", "Maj", "<>", "W", "X", "C", "V", "B", "N", ",", ";", ":", "!", "", "Maj"],
-    ["", "Ctrl", "Win", "Alt", "", "", "", "Espace", "", "", "", "Alt Gr", "Fn", "Menu", "Ctrl"],
-];
 
 /// Haut et bas du dégradé des touches éteintes du schéma vectoriel de secours.
 const KEY_TOP: Color32 = Color32::from_rgb(0x20, 0x28, 0x32);
 const KEY_BOTTOM: Color32 = Color32::from_rgb(0x12, 0x17, 0x1D);
 
-/// Dessine le clavier AZERTY. Avec une image (mode réactif actif), chaque touche prend la couleur
-/// réellement affichée par le clavier, avec un léger halo autour des touches allumées.
-fn keyboard_schema(ui: &mut Ui, frame: Option<&LedFrame>) {
+/// Dessine le clavier avec les libellés de la disposition active du PC (5 lignes × 15 touches, la même
+/// grille que la matrice LED du Huntsman Mini). Avec une image (mode réactif actif), chaque touche prend
+/// la couleur réellement affichée par le clavier, avec un léger halo autour des touches allumées.
+fn keyboard_schema(ui: &mut Ui, frame: Option<&LedFrame>, info: &LayoutInfo) {
     let avail = ui.available_width();
     let gap = 4.0;
     let key_w = ((avail - gap * (COLS as f32 - 1.0)) / COLS as f32).clamp(30.0, 44.0);
@@ -1117,9 +1153,10 @@ fn keyboard_schema(ui: &mut Ui, frame: Option<&LedFrame>) {
     for r in 0..ROWS {
         let mut c = 0usize;
         while c < COLS {
-            let label = KB_LABELS[r][c];
+            let label = info.labels[r][c].as_str();
             if r == 4 && c == 4 {
                 // Barre d'espace : une seule touche qui couvre les colonnes 4 à 10 (LED au centre, colonne 7).
+                let label = info.labels[4][7].as_str();
                 let kr = key_rect(4, 4, 7);
                 let rgb = led(4, 7);
                 let (fill, stroke, text_col) = match rgb {
@@ -1165,6 +1202,97 @@ fn keyboard_schema(ui: &mut Ui, frame: Option<&LedFrame>) {
     }
 }
 
+/// Schéma vectoriel générique pour un produit Razer non détaillé : silhouette selon le type
+/// (souris, clavier ou autre produit) dans le même cadre que le schéma de la souris.
+fn generic_schema(ui: &mut Ui, kind: DeviceKind) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(228.0, 384.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect(
+        rect.shrink(1.0),
+        CornerRadius::same(14),
+        Color32::from_rgb(0x0F, 0x14, 0x1A),
+        Stroke::new(1.0, CARD_BORDER),
+        StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let body = Color32::from_rgb(0x1A, 0x21, 0x2A);
+    let edge = Stroke::new(1.5, BODY_EDGE);
+    match kind {
+        DeviceKind::Mouse => {
+            // Souris stylisée vue de dessus : corps, séparation des deux boutons, molette, flancs.
+            let b = egui::Rect::from_center_size(c + Vec2::new(0.0, 4.0), Vec2::new(108.0, 188.0));
+            p.rect_filled(b, CornerRadius::same(50), body);
+            p.rect(b, CornerRadius::same(50), Color32::TRANSPARENT, edge, StrokeKind::Inside);
+            p.line_segment([Pos2::new(c.x, b.top() + 8.0), Pos2::new(c.x, b.top() + 66.0)], Stroke::new(1.5, BODY_EDGE));
+            let wheel = egui::Rect::from_center_size(Pos2::new(c.x, b.top() + 40.0), Vec2::new(12.0, 28.0));
+            p.rect(wheel, CornerRadius::same(6), ACCENT_DARK, Stroke::new(1.2, ACCENT_BORDER), StrokeKind::Inside);
+            // Flancs (boutons latéraux suggérés).
+            p.line_segment([Pos2::new(b.left() + 2.0, c.y + 14.0), Pos2::new(b.left() + 26.0, c.y + 14.0)], Stroke::new(1.5, BODY_EDGE));
+            p.line_segment([Pos2::new(b.left() + 2.0, c.y + 30.0), Pos2::new(b.left() + 26.0, c.y + 30.0)], Stroke::new(1.5, BODY_EDGE));
+            p.circle_filled(Pos2::new(c.x, b.bottom() - 44.0), 14.0, Color32::from_rgb(0x11, 0x17, 0x1F));
+            bolt(&p, Pos2::new(c.x, b.bottom() - 44.0), 15.0, ACCENT);
+        }
+        DeviceKind::Keyboard => {
+            // Clavier stylisé : grille de touches, la barre d'espace allongée et une touche allumée.
+            let b = egui::Rect::from_center_size(c, Vec2::new(196.0, 104.0));
+            p.rect_filled(b, CornerRadius::same(10), body);
+            p.rect(b, CornerRadius::same(10), Color32::TRANSPARENT, edge, StrokeKind::Inside);
+            let rows = 5usize;
+            let cols = 12usize;
+            let pad = 10.0;
+            let gap = 4.0;
+            let kw = (b.width() - pad * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+            let kh = (b.height() - pad * 2.0 - gap * (rows as f32 - 1.0)) / rows as f32;
+            for r in 0..rows {
+                for k in 0..cols {
+                    if r == 4 && (4..8).contains(&k) {
+                        continue;
+                    }
+                    let x = b.left() + pad + k as f32 * (kw + gap);
+                    let y = b.top() + pad + r as f32 * (kh + gap);
+                    let kr = egui::Rect::from_min_size(Pos2::new(x, y), Vec2::new(kw, kh));
+                    let lit = (r == 1 && k == 2) || (r == 2 && k == 5);
+                    let (fill, stroke) = if lit {
+                        (ACCENT_DARK, Stroke::new(1.0, ACCENT))
+                    } else {
+                        (Color32::from_rgb(0x24, 0x2D, 0x38), Stroke::new(1.0, CARD_BORDER))
+                    };
+                    p.rect(kr, CornerRadius::same(3), fill, stroke, StrokeKind::Inside);
+                }
+            }
+            // Barre d'espace (colonnes 4 à 7 de la dernière rangée).
+            let x = b.left() + pad + 4.0 * (kw + gap);
+            let y = b.top() + pad + 4.0 * (kh + gap);
+            let space = egui::Rect::from_min_size(Pos2::new(x, y), Vec2::new(kw * 4.0 + gap * 3.0, kh));
+            p.rect(space, CornerRadius::same(3), Color32::from_rgb(0x24, 0x2D, 0x38), Stroke::new(1.0, CARD_BORDER), StrokeKind::Inside);
+        }
+        DeviceKind::Other => {
+            // Autre produit (casque, enceinte, tapis…) : carré arrondi et éclair aux couleurs de l'app.
+            let b = egui::Rect::from_center_size(c, Vec2::new(140.0, 140.0));
+            p.rect_filled(b, CornerRadius::same(30), body);
+            p.rect(b, CornerRadius::same(30), Color32::TRANSPARENT, edge, StrokeKind::Inside);
+            p.circle_filled(c, 42.0, ACCENT_DARK);
+            p.circle_stroke(c, 42.0, Stroke::new(1.5, ACCENT_BORDER));
+            bolt(&p, c, 42.0, ACCENT);
+        }
+    }
+    p.text(
+        Pos2::new(c.x, rect.bottom() - 30.0),
+        Align2::CENTER_CENTER,
+        "SCHÉMA GÉNÉRIQUE",
+        FontId::proportional(10.5),
+        MUTED,
+    );
+}
+
+/// Libellé lisible d'un raccourci de macro (0 = aucun).
+fn macro_hotkey_text(hotkey: u16) -> String {
+    if hotkey == 0 {
+        "Sans raccourci".to_string()
+    } else {
+        macros::hotkey_label(hotkey).to_string()
+    }
+}
 /// Bouton « puce » : plein vert quand sélectionné.
 fn chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let text = RichText::new(label)
@@ -1205,6 +1333,15 @@ fn pill(ui: &mut Ui, text: &str, color: Color32, bg: Color32, border: Color32) {
 }
 
 /// Ligne d'appareil peinte à la main dans la sidebar.
+/// Nom abrégé (28 caractères au plus) pour les titres de cartes.
+fn short_name(name: &str) -> String {
+    if name.chars().count() > 28 {
+        format!("{}…", name.chars().take(27).collect::<String>())
+    } else {
+        name.to_string()
+    }
+}
+
 fn device_row(ui: &mut Ui, name: &str, subtitle: &str, connected: bool, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 60.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -1236,10 +1373,16 @@ fn device_row(ui: &mut Ui, name: &str, subtitle: &str, connected: bool, selected
     } else {
         p.circle_stroke(dot_c, 4.5, Stroke::new(1.5, MUTED));
     }
+    // Les noms très longs (produits détectés) sont abrégés pour tenir dans la barre latérale.
+    let shown = if name.chars().count() > 30 {
+        format!("{}…", name.chars().take(29).collect::<String>())
+    } else {
+        name.to_string()
+    };
     p.text(
         Pos2::new(rect.left() + 42.0, rect.center().y - 10.0),
         Align2::LEFT_CENTER,
-        name,
+        shown,
         FontId::proportional(13.5),
         if selected { TEXT } else { TEXT_SOFT },
     );
@@ -1331,6 +1474,7 @@ impl eframe::App for App {
         self.sidebar(ui);
         self.main_panel(ui);
         self.confirm_delete_modal(&ctx);
+        self.confirm_macro_delete_modal(&ctx);
         self.toast_layer(&ctx);
     }
 }
@@ -1341,20 +1485,27 @@ impl Drop for App {
     fn drop(&mut self) {
         // Fermeture de l'interface : si le mode réactif logiciel tourne encore, on remet l'effet
         // firmware du clavier et on attend brièvement que le thread de fond ait terminé.
-        let kb = crate::devices::HUNTSMAN.pid;
-        let active = self.states.get(&kb).map(|s| s.reactive).unwrap_or(false);
-        if !active {
+        // Si un mode réactif logiciel tourne encore sur un clavier, on remet l'effet firmware.
+        let active_kbs: Vec<u16> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.def.kind == DeviceKind::Keyboard && s.reactive)
+            .map(|(pid, _)| *pid)
+            .collect();
+        if active_kbs.is_empty() {
             return;
         }
-        let Some(edit) = self.edits.get(&kb).cloned() else { return };
-        let _ = self.tx.send(Command::SetReactive {
-            pid: kb,
-            on: false,
-            restore: edit.effect,
-            rgb: (edit.color[0], edit.color[1], edit.color[2]),
-            speed: edit.speed,
-            tune: edit.reactive_tune(),
-        });
+        for kb in &active_kbs {
+            let Some(edit) = self.edits.get(kb).cloned() else { continue };
+            let _ = self.tx.send(Command::SetReactive {
+                pid: *kb,
+                on: false,
+                restore: edit.effect,
+                rgb: (edit.color[0], edit.color[1], edit.color[2]),
+                speed: edit.speed,
+                tune: edit.reactive_tune(),
+            });
+        }
         let deadline = Instant::now() + Duration::from_millis(900);
         while Instant::now() < deadline {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1482,7 +1633,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
-                        ui.label(RichText::new("RAZER LITE").size(17.0).strong().color(TEXT));
+                        ui.label(RichText::new("RAZER-RUST").size(17.0).strong().color(TEXT));
                         ui.label(RichText::new("Contrôle local · sans Synapse").size(11.0).color(MUTED));
                     });
                 });
@@ -1491,27 +1642,44 @@ impl App {
                 ui.add_space(4.0);
 
                 let mut clicked: Option<u16> = None;
-                for def in KNOWN.iter() {
+                // Appareils du registre : les deux produits détaillés, puis tout autre produit Razer détecté.
+                for def in crate::devices::all() {
                     let connected = self.present.contains(&def.pid);
                     let subtitle = match def.kind {
                         DeviceKind::Mouse => format!("Souris · {:04X}", def.pid),
                         DeviceKind::Keyboard => format!("Clavier · {:04X}", def.pid),
+                        DeviceKind::Other => format!("Produit Razer · {:04X}", def.pid),
                     };
                     if device_row(ui, def.name, &subtitle, connected, self.selected == def.pid).clicked() {
                         clicked = Some(def.pid);
                     }
                     ui.add_space(6.0);
                 }
+                ui.add_space(8.0);
+                section_label(ui, "OUTILS");
+                ui.add_space(4.0);
                 // Pseudo-appareil « Casque & micro » : volume / sourdine de Windows.
                 let audio_ok = matches!(&self.audio, Some(a) if matches!(&a.output, Some(Ok(_))));
                 if device_row(ui, "Casque & micro", "Audio Windows · volume", audio_ok, self.selected == HEADSET_ID).clicked() {
                     clicked = Some(HEADSET_ID);
                 }
+                ui.add_space(6.0);
+                // Pseudo-appareil « Macros » : raccourcis clavier F6–F12.
+                let macros_sub = if self.macro_recording {
+                    "Enregistrement en cours…".to_string()
+                } else {
+                    format!("{} enregistrée(s) · raccourcis", self.macros.len())
+                };
+                let macros_on = self.macro_recording || !self.macros.is_empty();
+                if device_row(ui, "Macros", &macros_sub, macros_on, self.selected == MACROS_ID).clicked() {
+                    clicked = Some(MACROS_ID);
+                }
                 if let Some(pid) = clicked {
                     self.selected = pid;
                     // La carte « Profils » affiche les profils enregistrés sur disque pour cet appareil.
-                    self.profile_names = if pid == HEADSET_ID { Vec::new() } else { profiles::list(pid) };
+                    self.profile_names = if pid == HEADSET_ID || pid == MACROS_ID { Vec::new() } else { profiles::list(pid) };
                     self.confirm_delete = None;
+                    self.confirm_macro_delete = None;
                 }
 
                 // Pied de sidebar, collé en bas.
@@ -1520,20 +1688,6 @@ impl App {
                     ui.add_space(2.0);
                     ui.label(RichText::new(format!("v{} · contrôle local, sans Synapse", crate::update::CURRENT)).size(11.0).color(MUTED));
                     self.update_footer(ui);
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for label in ["Snap Tap · bientôt", "Macros · bientôt"] {
-                            Frame::new()
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0, CARD_BORDER))
-                                .corner_radius(11.0)
-                                .inner_margin(Margin::symmetric(9, 3))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(label).size(11.0).color(MUTED));
-                                });
-                        }
-                    });
                     ui.add_space(10.0);
                     let sep = ui.available_rect_before_wrap();
                     ui.painter().hline(sep.x_range(), sep.bottom(), Stroke::new(1.0, CARD_BORDER));
@@ -1555,6 +1709,10 @@ impl App {
                     self.headset_panel(ui);
                     return;
                 }
+                if pid == MACROS_ID {
+                    self.macros_panel(ui);
+                    return;
+                }
                 let state = self.states.get(&pid).cloned();
                 let Some(state) = state else { return };
                 let def = state.def;
@@ -1566,6 +1724,7 @@ impl App {
                     let kind = match def.kind {
                         DeviceKind::Mouse => "SOURIS",
                         DeviceKind::Keyboard => "CLAVIER",
+                        DeviceKind::Other => "PRODUIT RAZER",
                     };
                     pill(ui, kind, TEXT_SOFT, CHIP_BG, CARD_BORDER);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1594,12 +1753,13 @@ impl App {
 
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if !state.connected {
-                        self.disconnected_card(ui, def);
+                        self.disconnected_card(ui, &def);
                         return;
                     }
                     match def.kind {
-                        DeviceKind::Mouse => self.mouse_view(ui, &state, def),
-                        DeviceKind::Keyboard => self.keyboard_view(ui, &state, def),
+                        DeviceKind::Mouse => self.mouse_view(ui, &state, &def),
+                        DeviceKind::Keyboard => self.keyboard_view(ui, &state, &def),
+                        DeviceKind::Other => self.other_view(ui, &state, &def),
                     }
                 });
             });
@@ -1630,6 +1790,11 @@ impl App {
 
     // -- Souris --
     fn mouse_view(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        // Souris non détaillée (produit détecté) : schéma et cartes génériques, sans les réglages propres à la Basilisk.
+        if !def.is_featured() {
+            self.other_view(ui, state, def);
+            return;
+        }
         let avail = ui.available_width();
         let battery_w = 262.0_f32.min(avail * 0.42).max(220.0);
 
@@ -1648,18 +1813,8 @@ impl App {
         ui.add_space(10.0);
         self.schema_card(ui, def);
         ui.add_space(10.0);
-        ui.horizontal_top(|ui| {
-            let w = ui.available_width();
-            let left_w = (w * 0.44).clamp(280.0, 400.0);
-            ui.vertical(|ui| {
-                ui.set_width(left_w);
-                self.stages_card(ui, state, def);
-            });
-            ui.add_space(10.0);
-            ui.vertical(|ui| {
-                self.trigger_card(ui, state);
-            });
-        });
+        // Les étages DPI sont désormais dans la carte « Sensibilité », juste au-dessus.
+        self.trigger_card(ui, state);
         ui.add_space(10.0);
         self.hypershift_card(ui, state);
         ui.add_space(10.0);
@@ -1674,12 +1829,21 @@ impl App {
     fn schema_card(&mut self, ui: &mut Ui, def: &DeviceDef) {
         let prior = self.hover_hotspot.take();
         let mut local: Option<u8> = None;
+        // Photo réelle uniquement pour la souris détaillée ; tout autre produit a droit à un schéma vectoriel.
+        let featured = def.is_featured();
         let photo = if self.photos && def.pid == crate::devices::BASILISK.pid { self.tex_mouse.clone() } else { None };
+        let title = if featured {
+            "Basilisk V3 X HyperSpeed · vue de dessus".to_string()
+        } else if photo.is_some() {
+            "Vue de dessus".to_string()
+        } else {
+            format!("{} · schéma générique", short_name(def.name))
+        };
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section_label(ui, "VOTRE SOURIS");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("Basilisk V3 X HyperSpeed · vue de dessus").size(11.0).color(MUTED));
+                    ui.label(RichText::new(title).size(11.0).color(MUTED));
                 });
             });
             ui.add_space(6.0);
@@ -1689,13 +1853,15 @@ impl App {
                     None => mouse_schema(ui, prior),
                 };
                 ui.add_space(14.0);
-                mouse_legend(ui, local.or(prior));
+                mouse_legend(ui, local.or(prior), !featured);
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new(match photo {
-                    Some(_) => "Photo produit © Razer · repères ajoutés par Razer Lite. Aucune image externe n'est requise : tout est intégré à l'application.",
-                    None => "Schéma vectoriel de secours (photo non disponible pour ce produit) · repères ajoutés par Razer Lite.",
+                RichText::new(match (&photo, featured) {
+                    (Some(_), true) => "Photo produit © Razer · repères ajoutés par Razer-Rust. Aucune image externe n'est requise : tout est intégré à l'application.",
+                    (Some(_), false) => "Photo produit © Razer · repères ajoutés par Razer-Rust.",
+                    (None, true) => "Schéma vectoriel de secours (photo non disponible pour ce produit) · repères ajoutés par Razer-Rust.",
+                    (None, false) => "Schéma vectoriel générique (produit non détaillé) · repères ajoutés par Razer-Rust.",
                 })
                 .size(10.5)
                 .color(MUTED),
@@ -1884,7 +2050,7 @@ impl App {
                 }
             }
             ui.label(
-                RichText::new("Mémorisé dans la souris : tout fonctionne sans Razer Lite ouvert. « DPI momentané » baisse la sensibilité tant que le bouton est tenu.")
+                RichText::new("Mémorisé dans la souris : tout fonctionne sans Razer-Rust ouvert. « DPI momentané » baisse la sensibilité tant que le bouton est tenu.")
                     .size(11.0)
                     .color(MUTED),
             );
@@ -1969,6 +2135,7 @@ impl App {
         let dpi = state.dpi.clone();
         let polling = state.polling.clone();
         let mut edit = self.edit(pid).clone();
+        let mut apply_stages = false;
 
         card(ui, |ui| {
             section_label(ui, "SENSIBILITÉ (DPI)");
@@ -2097,73 +2264,61 @@ impl App {
                     None => {}
                 }
             });
-        });
-        self.edits.insert(pid, edit);
-    }
 
-    fn stages_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
-        let pid = def.pid;
-        let max = def.dpi_max.max(100);
-        // Toujours repartir de l'état courant : la carte d'éclairage vient d'enregistrer le sien.
-        let mut edit = self.edit(pid).clone();
-        let mut apply = false;
-
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                section_label(ui, "ÉTAGES DPI");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if edit.stages_dirty { "Appliquer" } else { "Réappliquer" };
-                    if action_button(ui, label, edit.stages_dirty) {
-                        apply = true;
-                    }
-                });
-            });
-            ui.label(RichText::new("Le bouton DPI physique change d'étage.").size(11.5).color(MUTED));
-            ui.add_space(4.0);
-            match &state.stages {
-                Some(Ok(_)) if !edit.stages.is_empty() => {
-                    ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    for stage in edit.stages.iter_mut() {
-                        // Le firmware renvoie le numéro d'étage (champ « index », 1 à 5), pas sa position.
-                        let stage_index = stage.index;
-                        let active = stage_index == edit.active_stage;
-                        ui.horizontal(|ui| {
-                            if ui
-                                .radio(active, format!("#{stage_index}"))
-                                .on_hover_text("Étage actif")
-                                .clicked()
-                            {
-                                edit.active_stage = stage_index;
-                                edit.stages_dirty = true;
-                            }
-                            let mut x = stage.x;
-                            let r = ui.add(
-                                egui::DragValue::new(&mut x)
-                                    .range(100..=max)
-                                    .speed(10.0)
-                                    .suffix(" dpi"),
-                            );
-                            if r.changed() {
-                                stage.x = x;
-                                stage.y = x;
-                                edit.stages_dirty = true;
-                            }
-                        });
-                    }
+            // Étages DPI : le bouton DPI physique change d'étage. Intégrés ici, avec la sensibilité.
+            if matches!(&state.stages, Some(Ok(_))) {
+                ui.add_space(10.0);
+                let sep2 = ui.available_rect_before_wrap();
+                ui.painter().hline(sep2.x_range(), sep2.top(), Stroke::new(1.0, CARD_BORDER));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    section_label(ui, "ÉTAGES DPI");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if edit.stages_dirty { "Appliquer" } else { "Réappliquer" };
+                        if action_button(ui, label, edit.stages_dirty) {
+                            apply_stages = true;
+                        }
                     });
-                }
-                Some(Err(e)) => {
-                    error_line(ui, "Lecture impossible");
-                    ui.label(RichText::new(e).size(11.5).color(MUTED));
-                }
-                _ => {
+                });
+                ui.label(RichText::new("Le bouton DPI physique change d'étage.").size(11.5).color(MUTED));
+                ui.add_space(4.0);
+                if edit.stages.is_empty() {
                     ui.label(RichText::new("Chargement…").size(12.5).color(MUTED));
+                } else {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for stage in edit.stages.iter_mut() {
+                            // Le firmware renvoie le numéro d'étage (champ « index », 1 à 5), pas sa position.
+                            let stage_index = stage.index;
+                            let active = stage_index == edit.active_stage;
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .radio(active, format!("#{stage_index}"))
+                                    .on_hover_text("Étage actif")
+                                    .clicked()
+                                {
+                                    edit.active_stage = stage_index;
+                                    edit.stages_dirty = true;
+                                }
+                                let mut x = stage.x;
+                                let r = ui.add(
+                                    egui::DragValue::new(&mut x)
+                                        .range(100..=max)
+                                        .speed(10.0)
+                                        .suffix(" dpi"),
+                                );
+                                if r.changed() {
+                                    stage.x = x;
+                                    stage.y = x;
+                                    edit.stages_dirty = true;
+                                }
+                            });
+                        }
+                    });
                 }
             }
         });
-
-        if apply {
+        if apply_stages {
             let stages = edit.stages.clone();
             self.send(Command::SetDpiStages { pid, active: edit.active_stage, stages });
             edit.stages_dirty = false;
@@ -2227,6 +2382,7 @@ impl App {
         }
         p.reactive_speed = Some(edit.reactive_speed);
         p.reactive_bloom = Some(edit.reactive_bloom);
+        p.reactive_random = Some(edit.reactive_random);
         p
     }
 
@@ -2270,6 +2426,9 @@ impl App {
         if let Some(b) = p.reactive_bloom {
             edit.reactive_bloom = b.min(100);
         }
+        if let Some(r) = p.reactive_random {
+            edit.reactive_random = r;
+        }
     }
 
     /// Carte « PROFILS » : enregistrer le réglage actuel, appliquer ou supprimer un profil JSON.
@@ -2282,7 +2441,7 @@ impl App {
             ui.horizontal(|ui| {
                 section_label(ui, "PROFILS");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{} enregistré(s) · %APPDATA%\\RazerLite\\profiles", names.len())).size(11.0).color(MUTED));
+                    ui.label(RichText::new(format!("{} enregistré(s) · {}", names.len(), profiles::dir_display())).size(11.0).color(MUTED));
                 });
             });
             ui.add_space(2.0);
@@ -2680,43 +2839,56 @@ impl App {
         self.lighting_card(ui, state, def);
         ui.add_space(10.0);
 
-        // Photo réelle du clavier, avec les lettres AZERTY superposées et l'aperçu en direct de
-        // l'image envoyée au clavier quand le réactif tourne.
+        // Disposition réelle du clavier du PC (langue choisie dans Windows), lue une fois puis gardée en cache.
+        let info = layout::current();
+        let featured = def.is_featured();
+        // Matrice 5 × 15 connue du firmware du Huntsman Mini : seuls ces claviers ont l'aperçu en direct.
+        let detailed = def.pid == crate::devices::HUNTSMAN.pid;
+
+        // Photo réelle du clavier détaillé (ou schéma vectoriel), avec les lettres de VOTRE disposition
+        // superposées et l'aperçu en direct de l'image envoyée au clavier quand le réactif tourne.
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                section_label(ui, "VOTRE CLAVIER · AZERTY");
+                section_label(ui, &format!("VOTRE CLAVIER · {}", info.kind));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if state.reactive && self.live_frame.is_some() {
+                    if state.reactive && detailed && self.live_frame.is_some() {
                         pill(ui, "APERÇU EN DIRECT", ACCENT, ACCENT_DARK, ACCENT_BORDER);
                     }
                 });
             });
             ui.add_space(2.0);
-            if state.reactive {
+            if state.reactive && detailed {
                 ui.label(
                     RichText::new("Les touches s'allument comme sur votre clavier : appuyez, martelez une touche et regardez la couleur se diffuser autour.")
                         .size(12.0)
                         .color(MUTED),
                 );
+            } else if detailed {
+                ui.label(
+                    RichText::new(format!("Disposition « {} » de votre PC, superposée aux touches du Huntsman Mini. Activez le réactif ci-dessous pour voir le clavier s'éclairer ici, en direct.", info.name))
+                        .size(12.0)
+                        .color(MUTED),
+                );
             } else {
                 ui.label(
-                    RichText::new("Disposition réelle du Huntsman Mini. Activez le réactif ci-dessous pour voir le clavier s'éclairer ici, en direct.")
+                    RichText::new(format!("Disposition « {} » de votre PC. Ce produit n'est pas détaillé par Razer-Rust : le schéma reste générique.", info.name))
                         .size(12.0)
                         .color(MUTED),
                 );
             }
             ui.add_space(8.0);
-            let frame = if state.reactive { self.live_frame.as_ref() } else { None };
-            let photo = if self.photos { self.tex_kb.clone() } else { None };
+            let frame = if state.reactive && detailed { self.live_frame.as_ref() } else { None };
+            let photo = if self.photos && featured { self.tex_kb.clone() } else { None };
             match &photo {
-                Some(tex) => keyboard_photo(ui, tex, frame),
-                None => keyboard_schema(ui, frame),
+                Some(tex) => keyboard_photo(ui, tex, frame, &info),
+                None => keyboard_schema(ui, frame, &info),
             }
             ui.add_space(4.0);
             ui.label(
-                RichText::new(match photo {
-                    Some(_) => "Photo produit © Razer (clavier QWERTY d'origine) · lettres AZERTY et aperçu en direct ajoutés par Razer Lite.",
-                    None => "Schéma vectoriel de secours (photo non disponible pour ce produit).",
+                RichText::new(match (&photo, featured) {
+                    (Some(_), _) => "Photo produit © Razer (clavier QWERTY d'origine) · lettres de votre disposition et aperçu en direct ajoutés par Razer-Rust.",
+                    (None, true) => "Schéma vectoriel du Huntsman Mini (photo désactivée) · lettres de votre disposition et aperçu en direct ajoutés par Razer-Rust.",
+                    (None, false) => "Schéma vectoriel générique (produit non détaillé) · lettres de votre disposition ajoutées par Razer-Rust.",
                 })
                 .size(10.5)
                 .color(MUTED),
@@ -2724,26 +2896,56 @@ impl App {
         });
         ui.add_space(10.0);
 
-        self.reactive_card(ui, state, def);
+        if detailed {
+            self.reactive_card(ui, state, def);
+            ui.add_space(10.0);
+        }
+        self.snap_tap_card(ui);
         ui.add_space(10.0);
         self.profiles_card(ui, def);
-        ui.add_space(10.0);
+    }
+
+    /// Carte « SNAP TAP » : émulation logicielle, le firmware du Huntsman Mini ne le gère pas.
+    /// Le clavier envoie toujours les mêmes codes de touches : A / D désignent ici les positions
+    /// physiques (comme Q / D sur un clavier AZERTY), quel que soit le langage du clavier.
+    fn snap_tap_card(&mut self, ui: &mut Ui) {
+        let on = self.snap_tap;
+        let mut toggle = false;
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section_label(ui, "SNAP TAP");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    pill(ui, "Bientôt", MUTED, CHIP_BG, CARD_BORDER);
+                let row_w = ui.available_width();
+                ui.allocate_ui_with_layout(Vec2::new(row_w, 34.0), Layout::right_to_left(Align::Center), |ui| {
+                    if on {
+                        if action_button(ui, "Désactiver", false) {
+                            toggle = true;
+                        }
+                    } else if action_button(ui, "Activer", true) {
+                        toggle = true;
+                    }
                 });
             });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Le Snap Tap rend la dernière des deux touches opposées (positions physiques A / D du clavier, quel que soit le langage) immédiatement prioritaire : quand les deux sont tenues, relâcher la première ne coupe plus le déplacement.")
+                    .size(12.5)
+                    .color(TEXT_SOFT),
+            );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
-                    "Le Huntsman Mini ne gère pas le Snap Tap dans son firmware : il faudra une émulation logicielle. En attendant, gardez Synapse pour cette fonction.",
-                )
-                .size(12.5)
+                RichText::new(if on {
+                    "Activé tant que Razer-Rust est ouvert (même réduit dans la barre des tâches). Seules ces deux touches sont concernées ; la frappe normale n'est pas modifiée."
+                } else {
+                    "Le firmware du Huntsman Mini ne gère pas le Snap Tap : Razer-Rust l'émule par logiciel. Seules ces deux touches sont concernées ; la frappe normale n'est pas modifiée."
+                })
+                .size(11.5)
                 .color(MUTED),
             );
         });
+        if toggle {
+            self.snap_tap = !on;
+            self.send(Command::SetSnapTap { on: self.snap_tap });
+        }
     }
 
     // -- Réactif logiciel (clavier) --
@@ -2775,7 +2977,7 @@ impl App {
             ui.add_space(2.0);
             if active {
                 ui.label(
-                    RichText::new("Activé : tapez sur le clavier. Chaque appui allume la touche d'une couleur ; plus vous martelez la même touche, plus elle monte jusqu'à 100 % et diffuse sa couleur sur les touches voisines, puis tout s'éteint doucement.")
+                    RichText::new("Activé : tapez sur le clavier. Chaque appui allume la touche d'une couleur (aléatoire par défaut, ou fixe) ; plus vous martelez la même touche, plus elle monte jusqu'à 100 % et diffuse sa couleur sur les touches voisines, puis tout s'éteint doucement.")
                         .size(12.5)
                         .color(TEXT_SOFT),
                 );
@@ -2787,7 +2989,7 @@ impl App {
                 );
             } else {
                 ui.label(
-                    RichText::new("Chaque appui allume la touche d'une couleur ; la répéter fait monter la luminosité jusqu'à 100 % et diffuse la couleur en halo sur les touches voisines, puis tout s'éteint doucement. Remplace l'effet choisi ci-dessus pendant l'activation et s'affiche en direct dans le schéma.")
+                    RichText::new("Chaque appui allume la touche avec une couleur aléatoire (ou une couleur fixe au choix) ; la répéter fait monter la luminosité jusqu'à 100 % et diffuse la couleur en halo sur les touches voisines, puis tout s'éteint doucement. Remplace l'effet choisi ci-dessus pendant l'activation et s'affiche en direct dans le schéma.")
                         .size(12.5)
                         .color(MUTED),
                 );
@@ -2847,9 +3049,54 @@ impl App {
                     .size(11.0)
                     .color(MUTED),
             );
+            ui.add_space(10.0);
+            let sep = ui.available_rect_before_wrap();
+            ui.painter().hline(sep.x_range(), sep.top(), Stroke::new(1.0, CARD_BORDER));
+            ui.add_space(10.0);
+
+            // Couleur des touches : aléatoire à chaque appui (par défaut) ou couleur fixe au choix.
+            let r = ui.checkbox(&mut edit.reactive_random, RichText::new("Couleurs aléatoires à chaque appui").size(12.5).color(TEXT_SOFT));
+            if r.changed() {
+                changed = true;
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.add_sized(
+                    [150.0, 24.0],
+                    egui::Label::new(RichText::new("Couleur fixe").size(12.5).color(if edit.reactive_random { MUTED } else { TEXT_SOFT })),
+                );
+                let current = (edit.color[0], edit.color[1], edit.color[2]);
+                for c in SWATCHES {
+                    let selected = !edit.reactive_random && current == c;
+                    if swatch(ui, c, selected) {
+                        edit.color = [c.0, c.1, c.2];
+                        edit.reactive_random = false;
+                        changed = true;
+                    }
+                }
+                // Sélecteur libre : ouvrir la palette et choisir une teinte bascule en couleur fixe.
+                let was_random = edit.reactive_random;
+                let pick = egui::color_picker::color_edit_button_srgb(ui, &mut edit.color);
+                if pick.changed() || (pick.clicked() && was_random) {
+                    edit.color_dirty = false;
+                    edit.reactive_random = false;
+                    changed = true;
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(if edit.reactive_random {
+                    "Chaque touche frappée reçoit une nouvelle couleur vive ; le halo reprend la couleur de la touche."
+                } else {
+                    "Toutes les touches s'allument avec la couleur fixe choisie ; le halo reprend cette couleur."
+                })
+                .size(11.0)
+                .color(MUTED),
+            );
         });
 
-        let new_tune = ReactiveTune { speed: edit.reactive_speed, bloom: edit.reactive_bloom };
+        let new_tune = edit.reactive_tune();
         self.edits.insert(pid, edit);
         if changed && active {
             // Appliqué tout de suite : le prochain aperçu en direct utilise les nouveaux réglages.
@@ -2864,6 +3111,296 @@ impl App {
                 speed: restore.2,
                 tune: new_tune,
             });
+        }
+    }
+
+    // -- Produits Razer génériques (détectés automatiquement, non détaillés) --
+    /// Carte de présentation d'un produit non détaillé : schéma vectoriel générique, nom et
+    /// fonctions reconnues à la détection.
+    fn generic_overview_card(&mut self, ui: &mut Ui, def: &DeviceDef) {
+        let mut feats: Vec<&str> = Vec::new();
+        if def.battery { feats.push("batterie"); }
+        if def.dpi { feats.push("sensibilité (DPI)"); }
+        if def.lighting { feats.push("éclairage"); }
+        if def.polling { feats.push("taux de sondage"); }
+        let feats_text = if feats.is_empty() {
+            "Aucune fonction réglable n'a été reconnue pour ce modèle.".to_string()
+        } else {
+            format!("Fonctions reconnues : {}.", feats.join(", "))
+        };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "PRODUIT RAZER DÉTECTÉ");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("PID {:04X}", def.pid)).size(11.0).color(MUTED));
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_top(|ui| {
+                generic_schema(ui, def.kind);
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 6.0).clamp(200.0, 360.0));
+                    ui.label(RichText::new(def.name).size(15.0).strong().color(TEXT));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Détecté automatiquement par Razer-Rust. Ce modèle n'est pas détaillé (ni photo, ni plan des boutons) : le dessin est un schéma générique.")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(feats_text).size(12.5).color(TEXT_SOFT));
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Schéma vectoriel générique (produit non détaillé) · dessiné par Razer-Rust.")
+                    .size(10.5)
+                    .color(MUTED),
+            );
+        });
+    }
+
+    /// Vue d'un produit Razer détecté mais non détaillé (casque, clavier, souris, tapis…) : schéma
+    /// vectoriel générique et uniquement les fonctions réellement reconnues à la détection.
+    fn other_view(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        self.generic_overview_card(ui, def);
+        ui.add_space(10.0);
+        let has_battery = def.battery;
+        let has_dpi = def.dpi;
+        if has_battery && has_dpi {
+            let avail = ui.available_width();
+            let battery_w = 262.0_f32.min(avail * 0.42).max(220.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(battery_w);
+                    self.battery_card(ui, state);
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    self.dpi_card(ui, state, def);
+                });
+            });
+            ui.add_space(10.0);
+        } else if has_battery {
+            self.battery_card(ui, state);
+            ui.add_space(10.0);
+        } else if has_dpi {
+            self.dpi_card(ui, state, def);
+            ui.add_space(10.0);
+        }
+        if def.lighting {
+            self.lighting_card(ui, state, def);
+            ui.add_space(10.0);
+        }
+        if !has_battery && !has_dpi && !def.lighting {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("Razer-Rust a bien reconnu ce produit, mais son firmware n'expose aucune fonction réglable connue (ni batterie, ni DPI, ni éclairage). Il reste visible dans la liste pour vous rappeler qu'il est branché.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+            });
+        }
+    }
+
+    // -- Macros (pseudo-appareil « Macros ») --
+    /// Panneau principal de la vue « Macros » : titre, état, puis la liste et le formulaire.
+    fn macros_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Macros").size(22.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            pill(ui, "CLAVIER", TEXT_SOFT, CHIP_BG, CARD_BORDER);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Actualiser").size(12.5).color(TEXT_SOFT))
+                            .fill(CHIP_BG)
+                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                            .corner_radius(10.0),
+                    )
+                    .on_hover_text("Relire les macros enregistrées")
+                    .clicked()
+                {
+                    self.send(Command::Refresh);
+                }
+                ui.add_space(4.0);
+                if self.macro_recording {
+                    pill(ui, "Enregistrement…", WARN, Color32::from_rgb(0x2A, 0x22, 0x10), Color32::from_rgb(0x6B, 0x56, 0x29));
+                } else if self.macros.is_empty() {
+                    pill(ui, "Aucune macro", MUTED, CHIP_BG, CARD_BORDER);
+                } else {
+                    pill(ui, &format!("{} macro(s)", self.macros.len()), ACCENT, ACCENT_DARK, ACCENT_BORDER);
+                }
+            });
+        });
+        ui.add_space(14.0);
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.macros_view(ui);
+        });
+    }
+
+    /// Vue « Macros » : enregistrer une suite de touches, la rejouer, lui donner un raccourci F6–F12.
+    fn macros_view(&mut self, ui: &mut Ui) {
+        let recording = self.macro_recording;
+        let macros = self.macros.clone();
+
+        // -- Enregistrement d'une nouvelle macro --
+        card(ui, |ui| {
+            section_label(ui, "ENREGISTRER UNE MACRO");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Une macro rejoue une suite de touches (frapper une phrase, un raccourci répétitif…) avec les mêmes délais. Pendant l'enregistrement, les touches sont avalées : rien ne s'écrit dans les autres fenêtres. La souris reste utilisable pour cliquer sur « Arrêter ».")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+            ui.add_space(10.0);
+            if recording {
+                ui.horizontal_wrapped(|ui| {
+                    // Pastille rouge clignotante (dessinée, la police par défaut n'a pas le caractère « ● »).
+                    let t = ui.input(|i| i.time);
+                    let a = (0.55 + 0.45 * (t * 4.0).sin().abs()) as f32;
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.0, Color32::from_rgba_unmultiplied(0xF0, 0x5A, 0x4A, (a * 255.0) as u8));
+                    ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    ui.label(RichText::new("Enregistrement en cours : tapez maintenant la suite de touches à mémoriser.").size(13.0).color(TEXT).strong());
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "Arrêter et enregistrer", true) {
+                        self.send(Command::MacroRecordStop { save: true });
+                    }
+                    if action_button(ui, "Abandonner", false) {
+                        self.send(Command::MacroRecordStop { save: false });
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Nom").size(12.5).color(TEXT_SOFT));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_macro_name)
+                            .hint_text("Ex. Bonjour, Coller, Recharger…")
+                            .desired_width(230.0)
+                            .char_limit(32),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Raccourci de lecture").size(12.5).color(TEXT_SOFT));
+                    let mut hk = self.new_macro_hotkey;
+                    egui::ComboBox::from_id_salt("new_macro_hotkey")
+                        .selected_text(macro_hotkey_text(hk))
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut hk, 0, "Aucun");
+                            for (scan, label) in macros::HOTKEYS {
+                                ui.selectable_value(&mut hk, scan, label);
+                            }
+                        });
+                    self.new_macro_hotkey = hk;
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "Commencer l'enregistrement", true) {
+                        self.send(Command::MacroRecordStart {
+                            name: self.new_macro_name.clone(),
+                            hotkey: self.new_macro_hotkey,
+                        });
+                    }
+                    ui.label(
+                        RichText::new("Durée maximale : 60 secondes ou 600 événements (arrêt et enregistrement automatiques).")
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                });
+            }
+        });
+        ui.add_space(10.0);
+
+        // -- Liste des macros enregistrées --
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "MES MACROS");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{} · {}\\macros.json", macros.len(), "%APPDATA%\\RazerRust")).size(11.0).color(MUTED));
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Les raccourcis F6 à F12 fonctionnent partout, même quand une autre fenêtre est active : la touche est alors réservée à la macro. Un raccourci n'appartient qu'à une seule macro.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+            if macros.is_empty() {
+                ui.label(RichText::new("Aucune macro pour l'instant. Enregistrez-en une ci-dessus : elle apparaîtra ici, prête à être lue d'un clic ou d'un raccourci.").size(12.5).color(MUTED));
+            }
+            for m in &macros {
+                let dur_ms: u64 = m.events.iter().map(|e| e.dt as u64).sum();
+                let dur = if dur_ms >= 1000 { format!("{:.1} s", dur_ms as f32 / 1000.0) } else { format!("{dur_ms} ms") };
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&m.name).size(13.5).color(TEXT).strong());
+                        ui.label(RichText::new(format!("{} événements · durée {dur}", m.events.len())).size(11.0).color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(ui, "Supprimer", false) {
+                            self.confirm_macro_delete = Some(m.name.clone());
+                        }
+                        if action_button(ui, "Lire", true) {
+                            self.send(Command::MacroPlay { name: m.name.clone() });
+                        }
+                        let mut hk = m.hotkey;
+                        let before = hk;
+                        egui::ComboBox::from_id_salt(format!("hk_{}", m.name))
+                            .selected_text(macro_hotkey_text(hk))
+                            .width(92.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut hk, 0, "Sans raccourci");
+                                for (scan, label) in macros::HOTKEYS {
+                                    ui.selectable_value(&mut hk, scan, label);
+                                }
+                            });
+                        if hk != before {
+                            self.send(Command::MacroSetHotkey { name: m.name.clone(), hotkey: hk });
+                        }
+                        ui.label(RichText::new("Raccourci").size(11.5).color(MUTED));
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    /// Petite fenêtre de confirmation avant de supprimer une macro.
+    fn confirm_macro_delete_modal(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.confirm_macro_delete.clone() else { return };
+        let mut close = false;
+        let mut confirmed = false;
+        egui::Window::new("Supprimer la macro")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(Frame::new().fill(CARD).stroke(Stroke::new(1.0, CARD_BORDER)).corner_radius(16.0).inner_margin(Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(330.0);
+                ui.label(RichText::new(format!("Supprimer définitivement la macro « {name} » ?")).size(13.5).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Son raccourci est libéré et ne lancera plus rien.").size(12.0).color(MUTED));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "Supprimer", true) {
+                        confirmed = true;
+                        close = true;
+                    }
+                    if action_button(ui, "Annuler", false) {
+                        close = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.send(Command::MacroDelete { name });
+        }
+        if close {
+            self.confirm_macro_delete = None;
         }
     }
 

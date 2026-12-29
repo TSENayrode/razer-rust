@@ -12,7 +12,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FreePreparsedData, HidD_GetAttributes,
-    HidD_GetFeature, HidD_GetPreparsedData, HidD_SetFeature, HidP_GetCaps,
+    HidD_GetFeature, HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidP_GetCaps,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
@@ -190,6 +190,24 @@ pub fn enumerate_hid() -> Vec<HidInterface> {
 
 pub fn last_error() -> u32 {
     unsafe { GetLastError() }
+}
+
+/// Nom du produit déclaré par Windows pour cette interface (chaîne « Product »), s'il existe.
+pub fn product_name(info: &HidInterface) -> Option<String> {
+    let handle = open_path(&info.path)?;
+    let mut buf = [0u16; 128];
+    let ok = unsafe {
+        HidD_GetProductString(handle.0, buf.as_mut_ptr() as *mut c_void, (buf.len() * size_of::<u16>()) as u32)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let name = wide_to_string(&buf).trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 /// Poignée ouverte vers une interface HID.

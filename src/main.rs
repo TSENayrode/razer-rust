@@ -1,13 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! razer-lite : contrôle léger des périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed).
+//! Razer-Rust : contrôle léger des périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed
+//! et tout autre produit Razer détecté automatiquement).
 //!
 //! Lancement normal : interface graphique.
-//! `razer-lite --probe` : diagnostic en lecture seule dans la console (aucune fenêtre).
+//! `razer-rust --probe` : diagnostic en lecture seule dans la console (aucune fenêtre).
 
 mod app;
 mod audio;
 mod devices;
 mod hid;
+mod layout;
+mod macros;
 mod profiles;
 mod razer;
 mod reactive;
@@ -16,7 +19,6 @@ mod worker;
 
 use std::env;
 
-use devices::KNOWN;
 use hid::{enumerate_hid, RAZER_VID};
 use razer::RazerDevice;
 
@@ -35,11 +37,12 @@ fn probe() {
         );
     }
 
-    for def in &KNOWN {
+    // Découvre les autres produits Razer branchés (sondés une seule fois : type, nom, fonctions).
+    let present = devices::discover(&all);
+    for def in devices::all() {
         println!();
-        println!("== {} (PID {:04X}) ==", def.name, def.pid);
-        let present = razer.iter().any(|i| i.pid == def.pid);
-        if !present {
+        println!("== {} (PID {:04X}, {}) ==", def.name, def.pid, if def.is_featured() { "géré en détail" } else { "produit détecté" });
+        if !present.contains(&def.pid) {
             println!("  absent");
             continue;
         }
@@ -129,7 +132,8 @@ fn probe() {
     }
     println!("  sorties actives : {}", audio::list_outputs().join(" | "));
     println!("  profils : {}", profiles::dir().display());
-    for def in KNOWN.iter() {
+    println!("  macros  : {}", profiles::app_dir().join("macros.json").display());
+    for def in devices::all() {
         let names = profiles::list(def.pid);
         if !names.is_empty() {
             println!("    {:04X} : {} (dernier : {:?})", def.pid, names.join(", "), profiles::last_name(def.pid));
@@ -225,6 +229,14 @@ fn selftest() {
                     last_event = Instant::now();
                     *audio_seen = Some(a);
                 }
+                Ok(Event::Macros(list)) => {
+                    last_event = Instant::now();
+                    println!("  macros : {} enregistrée(s)", list.len());
+                }
+                Ok(Event::MacroRecording(on)) => {
+                    last_event = Instant::now();
+                    println!("  enregistrement de macro : {}", if on { "en cours" } else { "arrêté" });
+                }
                 Err(_) => {
                     if last_event.elapsed() > Duration::from_millis(1500) {
                         break;
@@ -311,7 +323,7 @@ fn selftest() {
 /// Vérifie la dernière Release GitHub (`--check-update`, ou `--check-update --download` pour
 /// récupérer le fichier de mise à jour sans l'installer).
 fn check_update(download: bool) {
-    println!("razer-lite v{} · dépôt {}", update::CURRENT, update::REPO);
+    println!("Razer-Rust v{} · dépôt {}", update::CURRENT, update::REPO);
     match update::latest() {
         Ok(None) => println!("aucune Release publiée pour l'instant"),
         Ok(Some(info)) => {
@@ -338,18 +350,29 @@ fn check_update(download: bool) {
     }
 }
 
+/// Icône de l'application (même dessin que l'exécutable et l'installateur, voir tools/make-icon.mjs).
+fn app_icon() -> Option<std::sync::Arc<eframe::egui::IconData>> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .ok()
+        .map(std::sync::Arc::new)
+}
+
 fn launch_gui() -> eframe::Result<()> {
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Razer-Rust")
+        .with_inner_size([1024.0, 952.0])
+        .with_min_inner_size([900.0, 640.0])
+        .with_app_id("razer-rust");
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Razer Lite")
-            .with_inner_size([1024.0, 952.0])
-            .with_min_inner_size([900.0, 640.0])
-            .with_app_id("razer-lite"),
+        viewport,
         centered: true,
         ..Default::default()
     };
     eframe::run_native(
-        "Razer Lite",
+        "Razer-Rust",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )
@@ -369,6 +392,8 @@ fn attach_parent_console() {
 fn attach_parent_console() {}
 
 fn main() {
+    // Reprend une seule fois les profils de l'ancien nom « Razer Lite » (%APPDATA%\RazerLite).
+    profiles::migrate_legacy();
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "--probe") {
         attach_parent_console();

@@ -1,8 +1,8 @@
 [package]
-name = "razer-lite"
-version = "0.2.0"
+name = "razer-rust"
+version = "0.3.0"
 edition = "2024"
-description = "Contrôle léger des périphériques Razer, sans Synapse"
+description = "Razer-Rust : contrôle léger des périphériques Razer, sans Synapse"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "clipboard", "links"] }

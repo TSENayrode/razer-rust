@@ -1,5 +1,6 @@
 //! Profils JSON : un dossier par utilisateur, un fichier par appareil et par profil.
-//! Emplacement : %APPDATA%\RazerLite\profiles\<pid>.json
+//! Emplacement : %APPDATA%\RazerRust\profiles\<pid>.json
+//! (les profils de l'ancien nom « Razer Lite », dans %APPDATA%\RazerLite, sont repris automatiquement)
 //! Chaque fichier est lisible et modifiable à la main : {"profiles": [...], "last": "nom"}.
 
 use std::fs;
@@ -72,11 +73,14 @@ pub struct Profile {
     /// Boutons de la souris (couche normale et couche HyperShift).
     #[serde(default)]
     pub buttons: Vec<ButtonCfg>,
-    /// Réglages du mode réactif logiciel (clavier) : vitesse 1 à 4, halo 0 à 100.
+    /// Réglages du mode réactif logiciel (clavier) : vitesse 1 à 4, halo 0 à 100,
+    /// couleur aléatoire à chaque appui (vrai) ou couleur fixe (faux).
     #[serde(default)]
     pub reactive_speed: Option<u8>,
     #[serde(default)]
     pub reactive_bloom: Option<u8>,
+    #[serde(default)]
+    pub reactive_random: Option<bool>,
 }
 
 impl Profile {
@@ -95,6 +99,7 @@ impl Profile {
             buttons: Vec::new(),
             reactive_speed: None,
             reactive_bloom: None,
+            reactive_random: None,
         }
     }
 
@@ -116,12 +121,39 @@ pub fn stages_to_cfg(stages: &[DpiStage]) -> Vec<StageCfg> {
     stages.iter().map(|s| StageCfg { x: s.x, y: s.y }).collect()
 }
 
-/// Dossier des profils (créé à la demande).
-pub fn dir() -> PathBuf {
+/// Dossier des données de l'application (%APPDATA%\RazerRust).
+pub fn app_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("RazerLite").join("profiles")
+    base.join("RazerRust")
+}
+
+/// Dossier des profils (créé à la demande).
+pub fn dir() -> PathBuf {
+    app_dir().join("profiles")
+}
+
+/// Emplacement des profils tel qu'affiché dans l'interface (raccourci lisible sous Windows).
+pub fn dir_display() -> String {
+    let dir = dir();
+    let app = app_dir();
+    match (app.file_name(), dir.file_name()) {
+        (Some(root), Some(sub)) => format!("%APPDATA%\\{}\\{}", root.to_string_lossy(), sub.to_string_lossy()),
+        _ => dir.display().to_string(),
+    }
+}
+
+/// Reprend une seule fois les données de l'ancien nom « Razer Lite » si le nouveau dossier n'existe pas.
+pub fn migrate_legacy() {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let old = base.join("RazerLite");
+    let new = app_dir();
+    if !new.exists() && old.is_dir() {
+        let _ = fs::rename(&old, &new);
+    }
 }
 
 fn file_path(pid: u16) -> PathBuf {
