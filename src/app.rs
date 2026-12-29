@@ -1,0 +1,2905 @@
+//! Interface graphique (egui) : thème sombre néon, sidebar appareils, cartes.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, Painter, Pos2,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextureHandle, TextureOptions, Ui, Vec2,
+};
+
+use crate::audio::AudioState;
+use crate::devices::{DeviceDef, DeviceKind, KNOWN};
+use crate::profiles::{self, ButtonCfg, Profile};
+use crate::razer::{ButtonMap, DpiStage, Effect};
+use crate::reactive::{Frame as LedFrame, ReactiveTune, COLS, ROWS};
+use crate::worker::{ButtonSlot, Command, DeviceState, Event};
+
+/// Identifiant réservé du pseudo-appareil « Casque & micro » (audio Windows), hors appareils Razer.
+const HEADSET_ID: u16 = 0xFFFF;
+
+// ---- Photos réelles des appareils (incorporées dans l'exécutable, aucune image externe requise) ----
+// Souris : Basilisk V3 X HyperSpeed détourée (355 × 608, RGBA). Clavier : Huntsman Mini (840 × 301, RGBA).
+// Les images source (PNG/JPG) sont dans `assets/` ; les `.rgba` sont les pixels bruts lus par l'app.
+const MOUSE_IMG_W: usize = 355;
+const MOUSE_IMG_H: usize = 608;
+const MOUSE_IMG_RGBA: &[u8] = include_bytes!("../assets/mouse_basilisk.rgba");
+const KB_IMG_W: usize = 840;
+const KB_IMG_H: usize = 301;
+const KB_IMG_RGBA: &[u8] = include_bytes!("../assets/keyboard_huntsman.rgba");
+
+// ---- Palette ----
+const BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x10);
+const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0F, 0x12, 0x16);
+const CARD: Color32 = Color32::from_rgb(0x15, 0x19, 0x1F);
+const CARD_HOVER: Color32 = Color32::from_rgb(0x1A, 0x1F, 0x26);
+const CARD_BORDER: Color32 = Color32::from_rgb(0x22, 0x29, 0x32);
+const CHIP_BG: Color32 = Color32::from_rgb(0x1C, 0x22, 0x2A);
+const TRACK: Color32 = Color32::from_rgb(0x24, 0x2B, 0x34);
+const ACCENT: Color32 = Color32::from_rgb(0x44, 0xD6, 0x2C);
+const ACCENT_DARK: Color32 = Color32::from_rgb(0x10, 0x2A, 0x12);
+const ACCENT_BORDER: Color32 = Color32::from_rgb(0x2E, 0x6B, 0x29);
+const TEXT: Color32 = Color32::from_rgb(0xEC, 0xF1, 0xF5);
+const TEXT_SOFT: Color32 = Color32::from_rgb(0xD5, 0xDD, 0xE4);
+const MUTED: Color32 = Color32::from_rgb(0x8B, 0x96, 0xA3);
+const WARN: Color32 = Color32::from_rgb(0xFF, 0xB0, 0x2E);
+const DANGER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x5C);
+
+const TOAST_DURATION: Duration = Duration::from_secs(4);
+
+const DPI_PRESETS: [u16; 6] = [400, 800, 1600, 3200, 6400, 12000];
+const SWATCHES: [(u8, u8, u8); 9] = [
+    (0x44, 0xD6, 0x2C), // vert Razer
+    (0x00, 0xE5, 0xFF), // cyan
+    (0x2F, 0x7B, 0xFF), // bleu
+    (0x9D, 0x4E, 0xFF), // violet
+    (0xFF, 0x2D, 0x87), // rose
+    (0xFF, 0x3B, 0x30), // rouge
+    (0xFF, 0x8A, 0x00), // orange
+    (0xFF, 0xE6, 0x00), // jaune
+    (0xFF, 0xFF, 0xFF), // blanc
+];
+
+// ---- Actions des boutons de la souris (couche normale et couche HyperShift) ----
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnAction {
+    Off,
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+    WheelUp,
+    WheelDown,
+    Clutch,
+    Hypershift,
+    DpiCycle,
+    Key,
+    Other,
+}
+
+/// Action usine d'un bouton sur une couche donnée (relevée sur la Basilisk V3 X HyperSpeed).
+fn default_action(button: u8, layer: u8) -> BtnAction {
+    match (button, layer) {
+        (3, _) => BtnAction::Middle,
+        (4, 0) => BtnAction::Back,
+        (5, 0) => BtnAction::Forward,
+        (4, 1) | (5, 1) => BtnAction::Off,
+        (9, _) => BtnAction::WheelUp,
+        (10, _) => BtnAction::WheelDown,
+        (96, _) => BtnAction::DpiCycle,
+        (57, 0) => BtnAction::Middle,
+        (57, 1) => BtnAction::Hypershift,
+        _ => BtnAction::Off,
+    }
+}
+
+fn default_label(button: u8, layer: u8) -> &'static str {
+    match (button, layer) {
+        (3, _) => "Par défaut (clic milieu)",
+        (4, 0) => "Par défaut (précédent)",
+        (4, 1) => "Par défaut (désactivé)",
+        (5, 0) => "Par défaut (suivant)",
+        (5, 1) => "Par défaut (désactivé)",
+        (9, _) => "Par défaut (molette haut)",
+        (10, _) => "Par défaut (molette bas)",
+        (96, _) => "Par défaut (changer d'étage DPI)",
+        (57, 0) => "Par défaut (clic milieu)",
+        (57, 1) => "Par défaut (HyperShift)",
+        _ => "Par défaut",
+    }
+}
+
+fn btn_action(map: &ButtonMap) -> BtnAction {
+    let n = (map.len as usize).min(5);
+    match map.id {
+        0 => BtnAction::Off,
+        1 if n >= 1 => match map.data[0] {
+            1 => BtnAction::Left,
+            2 => BtnAction::Right,
+            3 => BtnAction::Middle,
+            4 => BtnAction::Back,
+            5 => BtnAction::Forward,
+            9 => BtnAction::WheelUp,
+            10 => BtnAction::WheelDown,
+            _ => BtnAction::Other,
+        },
+        2 if n >= 2 => BtnAction::Key,
+        6 if n >= 1 => match map.data[0] {
+            5 => BtnAction::Clutch,
+            6 => BtnAction::DpiCycle,
+            _ => BtnAction::Other,
+        },
+        12 => BtnAction::Hypershift,
+        _ => BtnAction::Other,
+    }
+}
+
+fn action_label(a: BtnAction) -> &'static str {
+    match a {
+        BtnAction::Off => "Désactivé",
+        BtnAction::Left => "Clic gauche",
+        BtnAction::Right => "Clic droit",
+        BtnAction::Middle => "Clic milieu",
+        BtnAction::Back => "Bouton 4 (précédent)",
+        BtnAction::Forward => "Bouton 5 (suivant)",
+        BtnAction::WheelUp => "Molette haut",
+        BtnAction::WheelDown => "Molette bas",
+        BtnAction::Clutch => "DPI momentané (400)",
+        BtnAction::Hypershift => "Touche HyperShift",
+        BtnAction::DpiCycle => "Changer d'étage DPI",
+        BtnAction::Key => "Touche clavier",
+        BtnAction::Other => "Action personnalisée",
+    }
+}
+
+/// Action OBM à écrire pour obtenir l'action choisie (la touche clavier est gardée si elle existe déjà).
+fn action_map(action: BtnAction, layer: u8, current: &ButtonMap) -> ButtonMap {
+    match action {
+        BtnAction::Off => ButtonMap::off(),
+        BtnAction::Left => ButtonMap::mouse_button(1),
+        BtnAction::Right => ButtonMap::mouse_button(2),
+        BtnAction::Middle => ButtonMap::mouse_button(3),
+        BtnAction::Back => ButtonMap::mouse_button(4),
+        BtnAction::Forward => ButtonMap::mouse_button(5),
+        BtnAction::WheelUp => ButtonMap::mouse_button(9),
+        BtnAction::WheelDown => ButtonMap::mouse_button(10),
+        BtnAction::Clutch => ButtonMap::dpi_clutch(400, 400),
+        // Sur la gâchette, la couche HyperShift stocke exactement f12 [0] : on la restitue à l'identique.
+        BtnAction::Hypershift => if layer == 1 { ButtonMap::raw(12, &[0]) } else { ButtonMap::hypershift() },
+        BtnAction::DpiCycle => ButtonMap::raw(6, &[6]),
+        BtnAction::Key => {
+            if current.id == 2 && current.len >= 2 {
+                *current
+            } else {
+                ButtonMap::key(0, 0x04)
+            }
+        }
+        BtnAction::Other => *current,
+    }
+}
+
+/// Action OBM usine d'un bouton sur une couche (None si elle ne se reproduit pas à l'identique).
+fn default_map(button: u8, layer: u8) -> Option<ButtonMap> {
+    Some(match (button, layer) {
+        (3, _) | (57, 0) => ButtonMap::mouse_button(3),
+        (4, 0) => ButtonMap::mouse_button(4),
+        (5, 0) => ButtonMap::mouse_button(5),
+        (4, 1) | (5, 1) => ButtonMap::off(),
+        (9, _) => ButtonMap::mouse_button(9),
+        (10, _) => ButtonMap::mouse_button(10),
+        (96, _) => ButtonMap::raw(6, &[6]),
+        (57, 1) => ButtonMap::raw(12, &[0]),
+        _ => return None,
+    })
+}
+
+/// Choix proposés dans la liste d'actions d'un bouton (None = action usine).
+fn action_options(button: u8, layer: u8, allow_hypershift: bool) -> Vec<Option<BtnAction>> {
+    let mut v: Vec<Option<BtnAction>> = vec![None, Some(BtnAction::Off)];
+    v.extend([
+        Some(BtnAction::Left),
+        Some(BtnAction::Right),
+        Some(BtnAction::Middle),
+        Some(BtnAction::Back),
+        Some(BtnAction::Forward),
+        Some(BtnAction::DpiCycle),
+        Some(BtnAction::Clutch),
+        Some(BtnAction::Key),
+    ]);
+    if allow_hypershift && !(button == 57 && layer == 1) {
+        v.push(Some(BtnAction::Hypershift));
+    }
+    v
+}
+
+/// Numéro du repère du schéma de la souris associé à un bouton.
+fn hotspot_of(button: u8) -> u8 {
+    match button {
+        3 => 3,
+        4 => 4,
+        5 => 5,
+        57 => 6,
+        9 | 10 => 7,
+        96 => 8,
+        _ => 0,
+    }
+}
+
+/// Modificateurs clavier (bits de la fonction « Key » OBM).
+const HID_MODS: [(&str, u8); 5] = [
+    ("Aucun", 0),
+    ("Ctrl", 1),
+    ("Maj", 2),
+    ("Alt", 4),
+    ("Ctrl+Maj", 3),
+];
+
+/// Touches assignables (usage HID, page 7).
+const HID_KEYS: &[(&str, u8)] = &[
+    ("A", 0x04), ("B", 0x05), ("C", 0x06), ("D", 0x07), ("E", 0x08), ("F", 0x09), ("G", 0x0A),
+    ("H", 0x0B), ("I", 0x0C), ("J", 0x0D), ("K", 0x0E), ("L", 0x0F), ("M", 0x10), ("N", 0x11),
+    ("O", 0x12), ("P", 0x13), ("Q", 0x14), ("R", 0x15), ("S", 0x16), ("T", 0x17), ("U", 0x18),
+    ("V", 0x19), ("W", 0x1A), ("X", 0x1B), ("Y", 0x1C), ("Z", 0x1D),
+    ("1", 0x1E), ("2", 0x1F), ("3", 0x20), ("4", 0x21), ("5", 0x22), ("6", 0x23), ("7", 0x24),
+    ("8", 0x25), ("9", 0x26), ("0", 0x27),
+    ("Entrée", 0x28), ("Échap", 0x29), ("Retour arrière", 0x2A), ("Tab", 0x2B), ("Espace", 0x2C),
+    ("F1", 0x3A), ("F2", 0x3B), ("F3", 0x3C), ("F4", 0x3D), ("F5", 0x3E), ("F6", 0x3F),
+    ("F7", 0x40), ("F8", 0x41), ("F9", 0x42), ("F10", 0x43), ("F11", 0x44), ("F12", 0x45),
+    ("Impr. écran", 0x46), ("Début", 0x4A), ("Page préc.", 0x4B), ("Suppr", 0x4C), ("Fin", 0x4D),
+    ("Page suiv.", 0x4E), ("Flèche droite", 0x4F), ("Flèche gauche", 0x50), ("Flèche bas", 0x51),
+    ("Flèche haut", 0x52),
+];
+
+// ---- État local d'édition ----
+#[derive(Clone)]
+struct Edit {
+    init: bool,
+    dpi_x: u16,
+    dpi_y: u16,
+    link_xy: bool,
+    dpi_dirty: bool,
+    stages: Vec<DpiStage>,
+    active_stage: u8,
+    stages_dirty: bool,
+    effect: Effect,
+    color: [u8; 3],
+    speed: u8,
+    color_dirty: bool,
+    brightness: u8,
+    bright_dirty: bool,
+    /// Mode réactif logiciel (clavier) : vitesse 1 à 4, halo 0 à 100 %.
+    reactive_speed: u8,
+    reactive_bloom: u8,
+}
+
+impl Edit {
+    fn new() -> Self {
+        Self {
+            init: false,
+            dpi_x: 1600,
+            dpi_y: 1600,
+            link_xy: true,
+            dpi_dirty: false,
+            stages: Vec::new(),
+            active_stage: 0,
+            stages_dirty: false,
+            effect: Effect::Static,
+            color: [0x44, 0xD6, 0x2C],
+            speed: 2,
+            color_dirty: false,
+            brightness: 200,
+            bright_dirty: false,
+            reactive_speed: 2,
+            reactive_bloom: 60,
+        }
+    }
+
+    fn reactive_tune(&self) -> ReactiveTune {
+        ReactiveTune { speed: self.reactive_speed.clamp(1, 4), bloom: self.reactive_bloom.min(100) }
+    }
+
+    fn uses_color(&self) -> bool {
+        matches!(self.effect, Effect::Static | Effect::Breathing | Effect::Reactive)
+    }
+}
+
+/// Action demandée depuis la carte « Profils ».
+enum ProfileOp {
+    Save,
+    Apply(String),
+    Delete(String),
+}
+
+struct Toast {
+    ok: bool,
+    text: String,
+    at: Instant,
+}
+
+pub struct App {
+    tx: Sender<Command>,
+    rx: Receiver<Event>,
+    states: HashMap<u16, DeviceState>,
+    edits: HashMap<u16, Edit>,
+    present: Vec<u16>,
+    selected: u16,
+    toast: Option<Toast>,
+    started: bool,
+    // -- Casque & micro (audio Windows) --
+    audio: Option<AudioState>,
+    /// Valeurs en cours d'édition : [0] sortie (casque), [1] entrée (micro), de 0 à 1.
+    audio_vol: [f32; 2],
+    audio_mute: [bool; 2],
+    audio_dragging: [bool; 2],
+    // -- Clavier : aperçu en direct de l'image réactive --
+    live_frame: Option<LedFrame>,
+    // -- Souris : repère du schéma mis en évidence (survol d'une carte ou d'un repère) --
+    hover_hotspot: Option<u8>,
+    // -- Photos réelles (chargées une seule fois au démarrage) --
+    tex_mouse: Option<TextureHandle>,
+    tex_kb: Option<TextureHandle>,
+    // -- Mise à jour disponible (vérifiée en arrière-plan au démarrage) --
+    update: crate::update::UpdateState,
+    update_rx: Option<Receiver<Result<Option<crate::update::ReleaseInfo>, String>>>,
+    update_dl_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    // -- Photos réelles activées (RAZER_LITE_SCHEMA=1 force les schémas vectoriels de secours) --
+    photos: bool,
+    // -- Profils JSON de l'appareil sélectionné --
+    profile_names: Vec<String>,
+    new_profile_name: String,
+    confirm_delete: Option<String>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
+        load_cjk_font_if_needed(&cc.egui_ctx);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
+        crate::worker::spawn(cmd_rx, event_tx, cc.egui_ctx.clone());
+        let mut states = HashMap::new();
+        let mut edits = HashMap::new();
+        for def in KNOWN.iter() {
+            states.insert(def.pid, DeviceState::initial(def));
+            edits.insert(def.pid, Edit::new());
+        }
+        let selected = std::env::var("RAZER_LITE_SELECT")
+            .ok()
+            .and_then(|v| {
+                if v.trim().eq_ignore_ascii_case("casque") {
+                    Some(HEADSET_ID)
+                } else {
+                    u16::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+                }
+            })
+            .filter(|pid| *pid == HEADSET_ID || KNOWN.iter().any(|d| d.pid == *pid))
+            .unwrap_or(KNOWN[0].pid);
+        let profile_names = if selected == HEADSET_ID { Vec::new() } else { profiles::list(selected) };
+        // Vérification de mise à jour en arrière-plan : n'a jamais bloqué le démarrage.
+        let (upd_tx, upd_rx) = std::sync::mpsc::channel();
+        let upd_ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let _ = upd_tx.send(crate::update::check());
+            upd_ctx.request_repaint();
+        });
+        Self {
+            tx: cmd_tx,
+            rx: event_rx,
+            states,
+            edits,
+            present: Vec::new(),
+            selected,
+            toast: None,
+            started: false,
+            audio: None,
+            audio_vol: [0.5, 0.8],
+            audio_mute: [false, false],
+            audio_dragging: [false, false],
+            live_frame: None,
+            hover_hotspot: None,
+            tex_mouse: Some(cc.egui_ctx.load_texture("photo_souris", egui::ColorImage::from_rgba_unmultiplied([MOUSE_IMG_W, MOUSE_IMG_H], MOUSE_IMG_RGBA), TextureOptions::LINEAR)),
+            tex_kb: Some(cc.egui_ctx.load_texture("photo_clavier", egui::ColorImage::from_rgba_unmultiplied([KB_IMG_W, KB_IMG_H], KB_IMG_RGBA), TextureOptions::LINEAR)),
+            update: crate::update::UpdateState::Idle,
+            update_rx: Some(upd_rx),
+            update_dl_rx: None,
+            photos: std::env::var_os("RAZER_LITE_SCHEMA").is_none(),
+            profile_names,
+            new_profile_name: String::new(),
+            confirm_delete: None,
+        }
+    }
+
+    fn send(&self, cmd: Command) {
+        let _ = self.tx.send(cmd);
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Presence(list) => self.present = list,
+                Event::Snapshot(state) => {
+                    if state.def.kind == DeviceKind::Keyboard && state.pid == crate::devices::HUNTSMAN.pid && !state.reactive {
+                        self.live_frame = None;
+                    }
+                    let edit = self.edits.entry(state.pid).or_insert_with(Edit::new);
+                    if state.connected {
+                        if let Some(Ok((x, y))) = &state.dpi {
+                            if !edit.dpi_dirty {
+                                edit.dpi_x = *x;
+                                edit.dpi_y = *y;
+                            }
+                        }
+                        if let Some(Ok((active, stages))) = &state.stages {
+                            if !edit.stages_dirty && !stages.is_empty() {
+                                edit.active_stage = *active;
+                                edit.stages = stages.clone();
+                            }
+                        }
+                        if let Some(Ok(b)) = &state.brightness {
+                            if !edit.bright_dirty {
+                                edit.brightness = *b;
+                            }
+                        }
+                        edit.init = true;
+                    }
+                    self.states.insert(state.pid, state);
+                }
+                Event::Toast { ok, text } => {
+                    self.toast = Some(Toast { ok, text, at: Instant::now() });
+                }
+                Event::ReactiveFrame(frame) => {
+                    self.live_frame = Some(frame);
+                }
+                Event::Audio(a) => {
+                    // Ne pas remettre le curseur à sa place pendant que l'utilisateur le déplace.
+                    for i in 0..2 {
+                        let ep = if i == 0 { &a.output } else { &a.input };
+                        if let Some(Ok(ep)) = ep {
+                            if !self.audio_dragging[i] {
+                                self.audio_vol[i] = ep.volume.clamp(0.0, 1.0);
+                                self.audio_mute[i] = ep.mute;
+                            }
+                        }
+                    }
+                    self.audio = Some(a);
+                }
+            }
+        }
+    }
+
+    fn edit(&mut self, pid: u16) -> &mut Edit {
+        self.edits.entry(pid).or_insert_with(Edit::new)
+    }
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG;
+    visuals.window_fill = CARD;
+    visuals.extreme_bg_color = Color32::from_rgb(0x0E, 0x12, 0x16);
+    visuals.faint_bg_color = CARD;
+    visuals.override_text_color = Some(TEXT);
+    visuals.selection.bg_fill = Color32::from_rgb(0x2A, 0x5A, 0x26);
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.noninteractive.bg_fill = CARD;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, CARD_BORDER);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
+    for w in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        w.corner_radius = CornerRadius::same(10);
+    }
+    visuals.widgets.inactive.bg_fill = CHIP_BG;
+    visuals.widgets.inactive.weak_bg_fill = CHIP_BG;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, CARD_BORDER);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x26, 0x2E, 0x38);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x26, 0x2E, 0x38);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BORDER);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0x2E, 0x3A, 0x32);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2E, 0x3A, 0x32);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.open.bg_fill = CHIP_BG;
+    visuals.widgets.open.weak_bg_fill = CHIP_BG;
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_visuals(visuals);
+
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.slider_width = 220.0;
+        style.spacing.interact_size.y = 28.0;
+        style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
+        style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+        style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
+        style.text_styles.insert(TextStyle::Heading, FontId::proportional(22.0));
+        style.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0));
+    });
+}
+
+// ---- Petits composants ----
+
+fn section_label(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(11.0).color(MUTED).strong());
+}
+
+/// Bouton de mise à jour (deux lignes : titre + action) dans le pied de la barre latérale.
+fn update_button(ui: &mut Ui, title: &str, action: &str) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 50.0), Sense::click());
+    let hover = resp.hovered();
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CornerRadius::same(11),
+        if hover { Color32::from_rgb(0x16, 0x36, 0x19) } else { ACCENT_DARK },
+        Stroke::new(1.0, if hover { ACCENT } else { ACCENT_BORDER }),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.left_top() + Vec2::new(12.0, 9.0),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(12.5),
+        TEXT,
+    );
+    p.text(
+        rect.left_bottom() + Vec2::new(12.0, -9.0),
+        Align2::LEFT_BOTTOM,
+        action,
+        FontId::proportional(12.0),
+        ACCENT,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// Carte sombre avec bordure fine.
+fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(16.0)
+        .inner_margin(Margin::same(15))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+
+/// Charge une police système couvrant le chinois / japonais / coréen, uniquement si un profil
+/// enregistré en contient (sinon rien n'est chargé : l'outil reste léger).
+fn load_cjk_font_if_needed(ctx: &egui::Context) {
+    if !profiles::needs_cjk() {
+        return;
+    }
+    let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") else { return };
+    let data = egui::FontData::from_blob(std::sync::Arc::new(bytes), 0);
+    let families = vec![
+        egui::epaint::text::InsertFontFamily { family: egui::FontFamily::Proportional, priority: egui::epaint::text::FontPriority::Lowest },
+        egui::epaint::text::InsertFontFamily { family: egui::FontFamily::Monospace, priority: egui::epaint::text::FontPriority::Lowest },
+    ];
+    ctx.add_font(egui::epaint::text::FontInsert::new("cjk", data, families));
+}
+
+// ---- Schémas vectoriels (dessinés avec le painter egui) ----
+
+const BODY_FILL: Color32 = Color32::from_rgb(0x1E, 0x25, 0x2E);
+const BODY_CAP: Color32 = Color32::from_rgb(0x28, 0x31, 0x3C);
+const BODY_EDGE: Color32 = Color32::from_rgb(0x3A, 0x46, 0x54);
+
+/// Dégradé vertical doux dans un rectangle arrondi (bandes empilées ; coins arrondis en haut et en
+/// bas). Sert aux schémas vectoriels de secours, pour un rendu plus « produit » que des aplats.
+fn grad_rect(p: &Painter, r: egui::Rect, radius: u8, top: Color32, bottom: Color32) {
+    const N: usize = 8;
+    let mix = |a: Color32, b: Color32, t: f32| -> Color32 {
+        let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+    };
+    for i in 0..N {
+        let y0 = r.top() + r.height() * i as f32 / N as f32;
+        let y1 = if i == N - 1 { r.bottom() } else { r.top() + r.height() * (i + 1) as f32 / N as f32 };
+        let c = mix(top, bottom, (i as f32 + 0.5) / N as f32);
+        let rad = if i == 0 {
+            CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 }
+        } else if i == N - 1 {
+            CornerRadius { nw: 0, ne: 0, sw: radius, se: radius }
+        } else {
+            CornerRadius::ZERO
+        };
+        p.rect_filled(egui::Rect::from_min_max(Pos2::new(r.left(), y0), Pos2::new(r.right(), y1)), rad, c);
+    }
+}
+/// Repères du schéma de la souris : numéro et libellé.
+const MOUSE_HOTSPOTS: [(u8, &str); 8] = [
+    (1, "Clic gauche"),
+    (2, "Clic droit"),
+    (3, "Clic molette (appui)"),
+    (4, "Bouton 4 · pouce arrière"),
+    (5, "Bouton 5 · pouce avant"),
+    (6, "Gâchette multifonction"),
+    (7, "Molette haut / bas"),
+    (8, "Bouton DPI"),
+];
+
+/// Position des pastilles numérotées sur le schéma (fractions de la zone de dessin).
+const MOUSE_BADGES: [(u8, f32, f32); 8] = [
+    (1, 0.30, 0.17),
+    (2, 0.70, 0.17),
+    (3, 0.50, 0.150),
+    (4, 0.085, 0.675),
+    (5, 0.085, 0.560),
+    (6, 0.085, 0.450),
+    (7, 0.618, 0.150),
+    (8, 0.50, 0.325),
+];
+
+// ---- Photos réelles : souris et clavier reconnus ----
+
+/// Repères de la photo de la souris (numéro + position en fractions de l'image 355 × 608).
+const PHOTO_BADGES: [(u8, f32, f32); 8] = [
+    (1, 0.245, 0.125),
+    (2, 0.815, 0.125),
+    (3, 0.592, 0.068),
+    (4, 0.070, 0.700),
+    (5, 0.070, 0.590),
+    (6, 0.070, 0.475),
+    (7, 0.830, 0.270),
+    (8, 0.570, 0.445),
+];
+
+/// Zones mises en évidence quand un repère de la photo est survolé (x0, y0, x1, y1 en fractions).
+const PHOTO_ZONES: [(u8, f32, f32, f32, f32); 8] = [
+    (1, 0.100, 0.045, 0.555, 0.330),
+    (2, 0.630, 0.045, 0.955, 0.360),
+    (3, 0.532, 0.150, 0.652, 0.355),
+    (4, 0.100, 0.645, 0.250, 0.750),
+    (5, 0.095, 0.545, 0.215, 0.640),
+    (6, 0.085, 0.450, 0.190, 0.545),
+    (7, 0.532, 0.150, 0.652, 0.355),
+    (8, 0.515, 0.398, 0.628, 0.492),
+];
+
+/// Petits traits reliant un repère à la zone qu'il désigne : (numéro, départ, arrivée).
+const PHOTO_LEADERS: [(u8, (f32, f32), (f32, f32)); 5] = [
+    (3, (0.592, 0.092), (0.592, 0.158)),
+    (7, (0.806, 0.270), (0.660, 0.270)),
+    (6, (0.092, 0.475), (0.130, 0.500)),
+    (5, (0.092, 0.590), (0.150, 0.590)),
+    (4, (0.092, 0.700), (0.170, 0.700)),
+];
+
+/// Pastille numérotée d'un repère (même style que les schémas vectoriels).
+fn badge(p: &Painter, c: Pos2, id: u8, on: bool) {
+    if on {
+        p.circle_filled(c, 14.0, Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 46));
+        p.circle(c, 10.5, ACCENT, Stroke::new(1.5, ACCENT));
+        p.text(c, Align2::CENTER_CENTER, id.to_string(), FontId::proportional(11.5), BG);
+    } else {
+        p.circle(c, 10.5, Color32::from_rgb(0x0F, 0x14, 0x1A), Stroke::new(1.5, BODY_EDGE));
+        p.text(c, Align2::CENTER_CENTER, id.to_string(), FontId::proportional(11.5), TEXT_SOFT);
+    }
+}
+
+/// Photo réelle de la Basilisk V3 X HyperSpeed (détourée) avec ses 8 repères ; renvoie le repère survolé.
+fn mouse_photo(ui: &mut Ui, tex: &TextureHandle, prior: Option<u8>) -> Option<u8> {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(228.0, 384.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let h = rect.height();
+    let w = h * MOUSE_IMG_W as f32 / MOUSE_IMG_H as f32;
+    let img = egui::Rect::from_center_size(rect.center(), Vec2::new(w, h));
+    let pt = |x: f32, y: f32| Pos2::new(img.left() + x * w, img.top() + y * h);
+    let hover_pos = ui.ctx().pointer_hover_pos().filter(|pos| rect.contains(*pos));
+
+    let hit = |pos: Pos2| -> Option<u8> {
+        for &(id, bx, by) in PHOTO_BADGES.iter() {
+            if (pos - pt(bx, by)).length() <= 16.0 {
+                return Some(id);
+            }
+        }
+        let nx = (pos.x - img.left()) / w;
+        let ny = (pos.y - img.top()) / h;
+        if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+            return None;
+        }
+        // Flanc gauche : gâchette (6) devant, puis bouton 5 et bouton 4 vers l'arrière.
+        if nx < 0.24 {
+            if (0.42..0.53).contains(&ny) {
+                return Some(6);
+            }
+            if (0.53..0.64).contains(&ny) {
+                return Some(5);
+            }
+            if (0.64..0.76).contains(&ny) {
+                return Some(4);
+            }
+        }
+        // Molette : moitié haute = clic molette (3), moitié basse = molette haut/bas (7).
+        if (0.50..0.665).contains(&nx) {
+            if (0.145..0.235).contains(&ny) {
+                return Some(3);
+            }
+            if (0.235..0.365).contains(&ny) {
+                return Some(7);
+            }
+            if (0.395..0.495).contains(&ny) {
+                return Some(8);
+            }
+        }
+        if (0.665..0.80).contains(&nx) && (0.235..0.36).contains(&ny) {
+            return Some(7);
+        }
+        if nx >= 0.60 && ny < 0.42 {
+            return Some(2);
+        }
+        if (0.06..0.60).contains(&nx) && (0.03..0.40).contains(&ny) {
+            return Some(1);
+        }
+        None
+    };
+    let local = hover_pos.and_then(hit);
+    let hot = local.or(prior);
+
+    // Ombre portée douce sous la souris (l'image a un fond transparent).
+    let sh = img.shrink2(Vec2::new(10.0, 6.0)).translate(Vec2::new(0.0, 4.0));
+    p.rect_filled(sh, CornerRadius::same(70), Color32::from_rgba_unmultiplied(0, 0, 0, 70));
+    // Photo.
+    p.image(
+        tex.id(),
+        img,
+        egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+
+    // Traits de rappel vers la zone désignée.
+    for &(id, (ax, ay), (bx, by)) in PHOTO_LEADERS.iter() {
+        let on = hot == Some(id);
+        let col = if on { ACCENT } else { Color32::from_rgba_unmultiplied(0xEC, 0xF1, 0xF5, 60) };
+        p.line_segment([pt(ax, ay), pt(bx, by)], Stroke::new(if on { 1.6 } else { 1.0 }, col));
+        p.circle_filled(pt(bx, by), if on { 3.2 } else { 2.2 }, col);
+    }
+    // Zone survolée (ou désignée par un réglage plus bas) : contour vert.
+    if let Some(id) = hot {
+        if let Some(&(_, x0, y0, x1, y1)) = PHOTO_ZONES.iter().find(|z| z.0 == id) {
+            let zr = egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1));
+            p.rect(
+                zr,
+                CornerRadius::same(9),
+                Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 30),
+                Stroke::new(1.6, ACCENT),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    // Pastilles.
+    for &(id, bx, by) in PHOTO_BADGES.iter() {
+        badge(&p, pt(bx, by), id, hot == Some(id));
+    }
+    local
+}
+
+/// Position physique (en unités de touche, 15 u par rangée, disposition ANSI 60 %) de chaque colonne
+/// de la matrice LED du Huntsman Mini : (début, largeur). `None` = aucune touche à cet endroit
+/// (colonne de la touche « <> » ISO, absente d'un clavier ANSI comme sur la photo).
+fn kb_geometry(r: usize, c: usize) -> Option<(f32, f32)> {
+    match (r, c) {
+        (0, 1..=13) => Some((c as f32 - 1.0, 1.0)),
+        (0, 14) => Some((13.0, 2.0)),
+        (1, 1) => Some((0.0, 1.5)),
+        (1, 2..=13) => Some((c as f32 - 0.5, 1.0)),
+        (1, 14) => Some((13.5, 1.5)),
+        (2, 1) => Some((0.0, 1.75)),
+        (2, 2..=13) => Some((c as f32 - 0.25, 1.0)),
+        (2, 14) => Some((13.75, 1.25)),
+        (3, 1) => Some((0.0, 2.25)),
+        (3, 3..=12) => Some((c as f32 - 0.75, 1.0)),
+        (3, 14) => Some((12.25, 2.75)),
+        (4, 1) => Some((0.0, 1.25)),
+        (4, 2) => Some((1.25, 1.25)),
+        (4, 3) => Some((2.5, 1.25)),
+        (4, 4..=10) => Some((3.75, 6.25)),
+        (4, 11) => Some((10.0, 1.25)),
+        (4, 12) => Some((11.25, 1.25)),
+        (4, 13) => Some((12.5, 1.25)),
+        (4, 14) => Some((13.75, 1.25)),
+        _ => None,
+    }
+}
+
+/// Photo réelle du Huntsman Mini (mesures relevées sur l'image 1155 × 414) : la première touche
+/// commence à x = 16 px, une touche mesure 74,78 px, la rangée 0 est centrée à y = 66 px et les
+/// rangées sont espacées de 75 px. Les lettres AZERTY sont superposées aux touches de la photo.
+fn keyboard_photo(ui: &mut Ui, tex: &TextureHandle, frame: Option<&LedFrame>) {
+    const PHOTO_W: f32 = 1155.0;
+    const PHOTO_H: f32 = 414.0;
+    const X0: f32 = 16.0;
+    const UNIT: f32 = 74.78;
+    const Y0: f32 = 66.0;
+    const PITCH: f32 = 75.0;
+    let avail = ui.available_width().clamp(320.0, 720.0);
+    let h = (avail * PHOTO_H / PHOTO_W).round();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(avail, h), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.image(
+        tex.id(),
+        rect,
+        egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    let s = avail / PHOTO_W;
+    let live = frame.is_some();
+    if live {
+        // La photo est assombrie pour que l'éclairage réel envoyé au clavier ressorte nettement.
+        p.rect_filled(rect, CornerRadius::same(10), Color32::from_rgba_unmultiplied(6, 8, 11, 170));
+    }
+    let chip = |r: usize, k: f32, span: f32| -> egui::Rect {
+        let cx = rect.left() + (X0 + UNIT * (k + span * 0.5)) * s;
+        let cy = rect.top() + (Y0 + PITCH * r as f32) * s;
+        let half_w = ((span * UNIT - 15.0) * 0.5 * s).max(8.0);
+        let half_h = 29.0 * s;
+        egui::Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(half_w * 2.0, half_h * 2.0))
+    };
+    let lit = |r: usize, c: usize| -> Option<(u8, u8, u8)> {
+        frame.map(|f| f[r][c]).filter(|rgb| rgb.0 as u32 + rgb.1 as u32 + rgb.2 as u32 >= 24)
+    };
+    // 1) Halos des touches allumées (dessinés sous les pastilles).
+    if live {
+        for r in 0..ROWS {
+            for c in 0..COLS {
+                if let (Some((rr, gg, bb)), Some((k, span))) = (lit(r, c), kb_geometry(r, c)) {
+                    let kr = chip(r, k, span).expand(3.0);
+                    p.rect_filled(kr, CornerRadius::same(9), Color32::from_rgba_unmultiplied(rr, gg, bb, 84));
+                }
+            }
+        }
+    }
+    // 2) Pastilles AZERTY : lettres lisibles à la place des légendes QWERTY de la photo.
+    let u1 = UNIT * s;
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let label = KB_LABELS[r][c];
+            if label.is_empty() {
+                continue;
+            }
+            let Some((k, span)) = kb_geometry(r, c) else { continue };
+            let kr = chip(r, k, span);
+            let (fill, stroke, tcol) = match lit(r, c) {
+                Some((rr, gg, bb)) => {
+                    let lum = 0.299 * rr as f32 + 0.587 * gg as f32 + 0.114 * bb as f32;
+                    (
+                        Color32::from_rgb(rr, gg, bb),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
+                        if lum > 120.0 { BG } else { TEXT },
+                    )
+                }
+                None => (
+                    Color32::from_rgba_unmultiplied(10, 13, 17, if live { 226 } else { 216 }),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+                    TEXT_SOFT,
+                ),
+            };
+            p.rect(kr, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+            let n = label.chars().count();
+            let fs = if n >= 5 {
+                (u1 * 0.215).clamp(8.0, 11.5)
+            } else if n >= 3 {
+                (u1 * 0.27).clamp(9.0, 13.0)
+            } else {
+                (u1 * 0.36).clamp(10.0, 16.0)
+            };
+            p.text(kr.center(), Align2::CENTER_CENTER, label, FontId::proportional(fs), tcol);
+        }
+    }
+}
+/// Dessine la souris vue de dessus avec ses 8 repères ; renvoie le repère survolé.
+fn mouse_schema(ui: &mut Ui, prior: Option<u8>) -> Option<u8> {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(228.0, 384.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let w = rect.width();
+    let h = rect.height();
+    let pt = |x: f32, y: f32| Pos2::new(rect.left() + x * w, rect.top() + y * h);
+    let hover_pos = ui.ctx().pointer_hover_pos().filter(|pos| rect.contains(*pos));
+
+    let hit = |pos: Pos2| -> Option<u8> {
+        for &(id, bx, by) in MOUSE_BADGES.iter() {
+            if (pos - pt(bx, by)).length() <= 16.0 {
+                return Some(id);
+            }
+        }
+        let in_r = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            pos.x >= pt(x0, 0.0).x && pos.x <= pt(x1, 0.0).x && pos.y >= pt(0.0, y0).y && pos.y <= pt(0.0, y1).y
+        };
+        if in_r(0.01, 0.405, 0.15, 0.495) {
+            return Some(6);
+        }
+        if in_r(0.01, 0.515, 0.15, 0.605) {
+            return Some(5);
+        }
+        if in_r(0.01, 0.625, 0.15, 0.725) {
+            return Some(4);
+        }
+        if in_r(0.44, 0.05, 0.575, 0.255) {
+            return Some(3);
+        }
+        if in_r(0.44, 0.28, 0.56, 0.37) {
+            return Some(8);
+        }
+        if in_r(0.13, 0.03, 0.49, 0.38) {
+            return Some(1);
+        }
+        if in_r(0.51, 0.03, 0.87, 0.38) {
+            return Some(2);
+        }
+        None
+    };
+    let local = hover_pos.and_then(hit);
+    let hot = local.or(prior);
+
+    let rr = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1));
+
+    // 1) Ombre portée douce (deux couches) puis halo vert derrière le corps.
+    p.rect_filled(rr(0.095, 0.045, 0.905, 1.01), CornerRadius::same(72), Color32::from_rgba_unmultiplied(0, 0, 0, 55));
+    p.rect_filled(rr(0.11, 0.03, 0.89, 0.992), CornerRadius::same(70), Color32::from_rgba_unmultiplied(0, 0, 0, 70));
+    p.rect_filled(rr(0.16, 0.02, 0.84, 0.975), CornerRadius::same(60), Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 14));
+
+    // 2) Flanc gauche : gâchette (6) puis boutons du pouce (5 avant, 4 arrière), en dégradé.
+    for (id, y0, y1) in [(6u8, 0.405f32, 0.495f32), (5, 0.515, 0.605), (4, 0.625, 0.725)] {
+        let on = hot == Some(id);
+        let r = rr(0.012, y0, 0.165, y1);
+        if on {
+            p.rect_filled(r, CornerRadius::same(9), ACCENT_DARK);
+        } else {
+            grad_rect(&p, r, 9, Color32::from_rgb(0x30, 0x3A, 0x46), Color32::from_rgb(0x1F, 0x26, 0x2F));
+        }
+        p.rect(r, CornerRadius::same(9), Color32::TRANSPARENT, Stroke::new(1.5, if on { ACCENT } else { BODY_EDGE }), StrokeKind::Inside);
+        p.line_segment([pt(0.03, y0 + 0.012), pt(0.03, y1 - 0.012)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)));
+    }
+
+    // 3) Corps : dégradé vertical + liseré clair en haut (reflet) + contour.
+    let body = rr(0.12, 0.015, 0.88, 0.985);
+    grad_rect(&p, body, 68, Color32::from_rgb(0x2B, 0x34, 0x3F), Color32::from_rgb(0x12, 0x16, 0x1B));
+    p.rect(body, CornerRadius::same(68), Color32::TRANSPARENT, Stroke::new(1.5, BODY_EDGE), StrokeKind::Inside);
+    // Reflet vertical sur le flanc gauche du corps (comme sur une coque noire satinée).
+    p.line_segment([pt(0.135, 0.10), pt(0.135, 0.86)], Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 22)));
+
+    // 4) Boutons principaux (séparés par une fine fente), en dégradé ; vert sombre au survol.
+    for (id, x0, x1) in [(1u8, 0.133f32, 0.488f32), (2, 0.512, 0.867)] {
+        let on = hot == Some(id);
+        let r = rr(x0, 0.026, x1, 0.365);
+        if on {
+            p.rect_filled(r, CornerRadius::same(56), Color32::from_rgb(0x22, 0x3A, 0x26));
+        } else {
+            grad_rect(&p, r, 56, Color32::from_rgb(0x3A, 0x46, 0x55), Color32::from_rgb(0x25, 0x2E, 0x39));
+        }
+        p.rect(r, CornerRadius::same(56), Color32::TRANSPARENT, Stroke::new(1.5, if on { ACCENT } else { BODY_EDGE }), StrokeKind::Inside);
+        // Reflet en arc sur le haut du bouton.
+        let (cx0, cx1) = (x0 + 0.05, x1 - 0.05);
+        p.line_segment([pt(cx0, 0.058), pt(cx1, 0.058)], Stroke::new(1.6, Color32::from_rgba_unmultiplied(255, 255, 255, 30)));
+    }
+    // Fente entre les deux boutons et ligne de séparation avec le reste du corps.
+    p.line_segment([pt(0.50, 0.03), pt(0.50, 0.36)], Stroke::new(2.0, Color32::from_rgb(0x10, 0x14, 0x18)));
+    p.line_segment([pt(0.135, 0.375), pt(0.865, 0.375)], Stroke::new(1.0, Color32::from_rgb(0x0E, 0x12, 0x16)));
+
+    // 5) Molette (3) : logement sombre, halo vert quand elle est survolée, crans.
+    let wheel_on = hot == Some(3) || hot == Some(7);
+    if wheel_on {
+        p.rect_filled(rr(0.44, 0.045, 0.56, 0.255), CornerRadius::same(14), Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 36));
+    }
+    grad_rect(&p, rr(0.453, 0.055, 0.547, 0.245), 11, Color32::from_rgb(0x1B, 0x21, 0x28), Color32::from_rgb(0x08, 0x0B, 0x0E));
+    p.rect(rr(0.453, 0.055, 0.547, 0.245), CornerRadius::same(11), Color32::TRANSPARENT, Stroke::new(1.5, if wheel_on { ACCENT } else { BODY_EDGE }), StrokeKind::Inside);
+    for i in 1..5 {
+        let y = 0.055 + 0.19 * (i as f32 / 5.0);
+        p.line_segment([pt(0.474, y), pt(0.526, y)], Stroke::new(1.2, Color32::from_rgb(0x3A, 0x46, 0x54)));
+    }
+    // Bouton DPI (8), juste derrière la molette.
+    let dpi_on = hot == Some(8);
+    let dpi_r = rr(0.452, 0.283, 0.548, 0.367);
+    if dpi_on {
+        p.rect_filled(dpi_r, CornerRadius::same(8), ACCENT_DARK);
+    } else {
+        grad_rect(&p, dpi_r, 8, Color32::from_rgb(0x2C, 0x3A, 0x2E), Color32::from_rgb(0x17, 0x21, 0x19));
+    }
+    p.rect(dpi_r, CornerRadius::same(8), Color32::TRANSPARENT, Stroke::new(1.5, if dpi_on { ACCENT } else { ACCENT_BORDER }), StrokeKind::Inside);
+    // Petits chevrons « haut / bas » de part et d'autre de la molette pour le repère 7.
+    for (dir, y) in [(-1.0f32, 0.085f32), (1.0, 0.205)] {
+        let c = pt(0.50, y);
+        let s = 5.0;
+        let tri = vec![
+            c + Vec2::new(0.0, -dir * s * 0.6),
+            c + Vec2::new(-s, dir * s * 0.6),
+            c + Vec2::new(s, dir * s * 0.6),
+        ];
+        let col = if hot == Some(7) { ACCENT } else { MUTED };
+        p.add(egui::Shape::convex_polygon(tri, col, Stroke::NONE));
+    }
+
+    // Pastilles numérotées.
+    for &(id, bx, by) in MOUSE_BADGES.iter() {
+        let c = pt(bx, by);
+        let on = hot == Some(id);
+        if on {
+            p.circle_filled(c, 13.0, Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 40));
+            p.circle(c, 10.5, ACCENT, Stroke::new(1.5, ACCENT));
+            p.text(c, Align2::CENTER_CENTER, id.to_string(), FontId::proportional(11.5), BG);
+        } else {
+            p.circle(c, 10.5, Color32::from_rgb(0x0F, 0x14, 0x1A), Stroke::new(1.5, BODY_EDGE));
+            p.text(c, Align2::CENTER_CENTER, id.to_string(), FontId::proportional(11.5), TEXT_SOFT);
+        }
+    }
+    local
+}
+
+/// Légende numérotée du schéma de la souris (le repère mis en évidence est en vert).
+fn mouse_legend(ui: &mut Ui, hot: Option<u8>) {
+    ui.vertical(|ui| {
+        // Largeur bornée : la phrase d'explication passe à la ligne au lieu d'élargir la carte.
+        let w = (ui.available_width() - 6.0).clamp(220.0, 380.0);
+        ui.set_max_width(w);
+        ui.add_space(8.0);
+        for (id, label) in MOUSE_HOTSPOTS {
+            let on = hot == Some(id);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                let c = r.center();
+                let p = ui.painter();
+                if on {
+                    p.circle_filled(c, 10.5, ACCENT);
+                    p.text(c, Align2::CENTER_CENTER, id.to_string(), FontId::proportional(11.0), BG);
+                } else {
+                    p.circle(c, 9.5, Color32::from_rgb(0x0F, 0x14, 0x1A), Stroke::new(1.0, BODY_EDGE));
+                    p.text(c, Align2::CENTER_CENTER, id.to_string(), FontId::proportional(11.0), TEXT_SOFT);
+                }
+                ui.add_space(2.0);
+                ui.label(RichText::new(label).size(13.0).color(if on { ACCENT } else { TEXT_SOFT }).strong());
+            });
+            ui.add_space(5.0);
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Les boutons 4, 5 et la gâchette sont sur le flanc gauche, sous le pouce. Survolez un réglage plus bas : son repère s'allume.")
+                .size(11.0)
+                .color(MUTED),
+        );
+    });
+}
+
+/// Disposition AZERTY du Huntsman Mini : 5 lignes × 15 LED (même matrice que le firmware).
+const KB_LABELS: [[&str; COLS]; ROWS] = [
+    ["", "Échap", "&", "é", "\"", "'", "(", "-", "è", "_", "ç", "à", ")", "=", "Retour"],
+    ["", "Tab", "A", "Z", "E", "R", "T", "Y", "U", "I", "O", "P", "^", "$", "*"],
+    ["", "Caps", "Q", "S", "D", "F", "G", "H", "J", "K", "L", "M", "ù", "²", "Entrée"],
+    ["", "Maj", "<>", "W", "X", "C", "V", "B", "N", ",", ";", ":", "!", "", "Maj"],
+    ["", "Ctrl", "Win", "Alt", "", "", "", "Espace", "", "", "", "Alt Gr", "Fn", "Menu", "Ctrl"],
+];
+
+/// Haut et bas du dégradé des touches éteintes du schéma vectoriel de secours.
+const KEY_TOP: Color32 = Color32::from_rgb(0x20, 0x28, 0x32);
+const KEY_BOTTOM: Color32 = Color32::from_rgb(0x12, 0x17, 0x1D);
+
+/// Dessine le clavier AZERTY. Avec une image (mode réactif actif), chaque touche prend la couleur
+/// réellement affichée par le clavier, avec un léger halo autour des touches allumées.
+fn keyboard_schema(ui: &mut Ui, frame: Option<&LedFrame>) {
+    let avail = ui.available_width();
+    let gap = 4.0;
+    let key_w = ((avail - gap * (COLS as f32 - 1.0)) / COLS as f32).clamp(30.0, 44.0);
+    let key_h = (key_w * 0.84).round().max(27.0);
+    let total_w = key_w * COLS as f32 + gap * (COLS as f32 - 1.0);
+    let total_h = key_h * ROWS as f32 + gap * (ROWS as f32 - 1.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    let p = ui.painter_at(rect);
+
+    let led = |r: usize, c: usize| -> Option<(u8, u8, u8)> {
+        frame.map(|f| f[r][c]).filter(|rgb| *rgb != (0, 0, 0))
+    };
+    let key_rect = |r: usize, c0: usize, span: usize| -> egui::Rect {
+        let x = rect.left() + c0 as f32 * (key_w + gap);
+        let y = rect.top() + r as f32 * (key_h + gap);
+        egui::Rect::from_min_size(Pos2::new(x, y), Vec2::new(key_w * span as f32 + gap * (span as f32 - 1.0), key_h))
+    };
+    // Petit halo autour des touches allumées (dessiné avant les touches).
+    if let Some(f) = frame {
+        for r in 0..ROWS {
+            for c in 0..COLS {
+                let (rr, gg, bb) = f[r][c];
+                if (rr as u32 + gg as u32 + bb as u32) < 24 {
+                    continue;
+                }
+                let kr = key_rect(r, c, 1).expand(3.0);
+                p.rect_filled(kr, CornerRadius::same(9), Color32::from_rgba_unmultiplied(rr, gg, bb, 70));
+            }
+        }
+    }
+    // Touches.
+    for r in 0..ROWS {
+        let mut c = 0usize;
+        while c < COLS {
+            let label = KB_LABELS[r][c];
+            if r == 4 && c == 4 {
+                // Barre d'espace : une seule touche qui couvre les colonnes 4 à 10 (LED au centre, colonne 7).
+                let kr = key_rect(4, 4, 7);
+                let rgb = led(4, 7);
+                let (fill, stroke, text_col) = match rgb {
+                    Some((rr, gg, bb)) => {
+                        let lum = 0.299 * rr as f32 + 0.587 * gg as f32 + 0.114 * bb as f32;
+                        (Color32::from_rgb(rr, gg, bb), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)), if lum > 120.0 { BG } else { TEXT })
+                    }
+                    None => (Color32::TRANSPARENT, Stroke::new(1.0, CARD_BORDER), MUTED),
+                };
+                if fill.a() == 0 {
+                    grad_rect(&p, kr, 7, KEY_TOP, KEY_BOTTOM);
+                    p.rect(kr, CornerRadius::same(7), Color32::TRANSPARENT, stroke, StrokeKind::Inside);
+                } else {
+                    p.rect(kr, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
+                }
+                p.text(kr.center(), Align2::CENTER_CENTER, label, FontId::proportional((key_w * 0.27).clamp(9.5, 12.0)), text_col);
+                c = 11;
+                continue;
+            }
+            if !label.is_empty() {
+                let kr = key_rect(r, c, 1);
+                let rgb = led(r, c);
+                let (fill, stroke, text_col) = match rgb {
+                    Some((rr, gg, bb)) => {
+                        let lum = 0.299 * rr as f32 + 0.587 * gg as f32 + 0.114 * bb as f32;
+                        (Color32::from_rgb(rr, gg, bb), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)), if lum > 120.0 { BG } else { TEXT })
+                    }
+                    None => (Color32::TRANSPARENT, Stroke::new(1.0, CARD_BORDER), TEXT_SOFT),
+                };
+                if fill.a() == 0 {
+                    grad_rect(&p, kr, 7, KEY_TOP, KEY_BOTTOM);
+                    p.rect(kr, CornerRadius::same(7), Color32::TRANSPARENT, stroke, StrokeKind::Inside);
+                    // Reflet discret sur le bord supérieur de la touche.
+                    p.line_segment([Pos2::new(kr.left() + 6.0, kr.top() + 2.5), Pos2::new(kr.right() - 6.0, kr.top() + 2.5)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)));
+                } else {
+                    p.rect(kr, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
+                }
+                let fs = if label.chars().count() >= 5 { (key_w * 0.23).clamp(8.5, 10.5) } else { (key_w * 0.29).clamp(10.0, 12.5) };
+                p.text(kr.center(), Align2::CENTER_CENTER, label, FontId::proportional(fs), text_col);
+            }
+            c += 1;
+        }
+    }
+}
+
+/// Bouton « puce » : plein vert quand sélectionné.
+fn chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let text = RichText::new(label)
+        .size(13.0)
+        .color(if selected { BG } else { TEXT_SOFT })
+        .strong();
+    let btn = egui::Button::new(text)
+        .fill(if selected { ACCENT } else { CHIP_BG })
+        .stroke(if selected { Stroke::NONE } else { Stroke::new(1.0, CARD_BORDER) })
+        .corner_radius(15.0)
+        .min_size(Vec2::new(0.0, 30.0));
+    ui.add(btn).clicked()
+}
+
+/// Bouton d'action principal (vert) ou secondaire.
+fn action_button(ui: &mut Ui, label: &str, primary: bool) -> bool {
+    let text = RichText::new(label)
+        .size(13.5)
+        .color(if primary { BG } else { TEXT })
+        .strong();
+    let btn = egui::Button::new(text)
+        .fill(if primary { ACCENT } else { CHIP_BG })
+        .stroke(if primary { Stroke::NONE } else { Stroke::new(1.0, CARD_BORDER) })
+        .corner_radius(10.0)
+        .min_size(Vec2::new(0.0, 32.0));
+    ui.add(btn).clicked()
+}
+
+fn pill(ui: &mut Ui, text: &str, color: Color32, bg: Color32, border: Color32) {
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(12.0)
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.5).color(color).strong());
+        });
+}
+
+/// Ligne d'appareil peinte à la main dans la sidebar.
+fn device_row(ui: &mut Ui, name: &str, subtitle: &str, connected: bool, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 60.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    let bg = if selected {
+        CARD
+    } else if resp.hovered() {
+        CARD_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0, ACCENT_BORDER)
+    } else {
+        Stroke::NONE
+    };
+    p.rect(rect, 12.0, bg, stroke, StrokeKind::Inside);
+    if selected {
+        let bar = egui::Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, rect.top() + 18.0),
+            Pos2::new(rect.left() + 4.0, rect.bottom() - 18.0),
+        );
+        p.rect_filled(bar, 2.0, ACCENT);
+    }
+    let dot_c = Pos2::new(rect.left() + 24.0, rect.center().y);
+    if connected {
+        p.circle_stroke(dot_c, 8.0, Stroke::new(1.5, Color32::from_rgba_unmultiplied(0x44, 0xD6, 0x2C, 90)));
+        p.circle_filled(dot_c, 4.5, ACCENT);
+    } else {
+        p.circle_stroke(dot_c, 4.5, Stroke::new(1.5, MUTED));
+    }
+    p.text(
+        Pos2::new(rect.left() + 42.0, rect.center().y - 10.0),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(13.5),
+        if selected { TEXT } else { TEXT_SOFT },
+    );
+    p.text(
+        Pos2::new(rect.left() + 42.0, rect.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(11.5),
+        MUTED,
+    );
+    resp
+}
+
+/// Jauge circulaire (batterie). Centre vierge, l'appelant écrit dedans.
+fn gauge(ui: &mut Ui, diameter: f32, fraction: Option<f32>, color: Color32) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
+    let p = ui.painter();
+    let center = rect.center();
+    let radius = diameter * 0.5 - 8.0;
+    p.circle_stroke(center, radius, Stroke::new(9.0, TRACK));
+    if let Some(f) = fraction {
+        let f = f.clamp(0.0, 1.0);
+        if f > 0.002 {
+            let segments = ((f * 72.0).ceil() as usize).max(2);
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = f * std::f32::consts::TAU;
+            let mut pts = Vec::with_capacity(segments + 1);
+            for i in 0..=segments {
+                let a = start + sweep * (i as f32 / segments as f32);
+                pts.push(center + Vec2::new(a.cos(), a.sin()) * radius);
+            }
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                p.circle_filled(first, 4.5, color);
+                p.circle_filled(last, 4.5, color);
+            }
+            p.line(pts, Stroke::new(9.0, color));
+        }
+    }
+    rect
+}
+
+/// Petit éclair dessiné (pour l'état « en charge » et le logo).
+fn bolt(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let pts = vec![
+        center + Vec2::new(0.12, -0.5) * size,
+        center + Vec2::new(-0.28, 0.06) * size,
+        center + Vec2::new(-0.02, 0.06) * size,
+        center + Vec2::new(-0.14, 0.5) * size,
+        center + Vec2::new(0.28, -0.08) * size,
+        center + Vec2::new(0.02, -0.08) * size,
+    ];
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn swatch(ui: &mut Ui, rgb: (u8, u8, u8), selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    let color = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+    if selected {
+        p.rect_stroke(rect, 9.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+    } else if resp.hovered() {
+        p.rect_stroke(rect, 9.0, Stroke::new(1.5, Color32::from_rgb(0x4A, 0x55, 0x62)), StrokeKind::Inside);
+    }
+    p.rect_filled(rect.shrink(5.0), 7.0, color);
+    resp.clicked()
+}
+
+fn error_line(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.5).color(WARN));
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.started {
+            self.started = true;
+            self.send(Command::Refresh);
+        }
+        self.drain_events();
+        self.poll_update(&ctx);
+        if let Some(t) = &self.toast {
+            if t.at.elapsed() > TOAST_DURATION {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+        self.sidebar(ui);
+        self.main_panel(ui);
+        self.confirm_delete_modal(&ctx);
+        self.toast_layer(&ctx);
+    }
+}
+
+// ---- Sidebar ----
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Fermeture de l'interface : si le mode réactif logiciel tourne encore, on remet l'effet
+        // firmware du clavier et on attend brièvement que le thread de fond ait terminé.
+        let kb = crate::devices::HUNTSMAN.pid;
+        let active = self.states.get(&kb).map(|s| s.reactive).unwrap_or(false);
+        if !active {
+            return;
+        }
+        let Some(edit) = self.edits.get(&kb).cloned() else { return };
+        let _ = self.tx.send(Command::SetReactive {
+            pid: kb,
+            on: false,
+            restore: edit.effect,
+            rgb: (edit.color[0], edit.color[1], edit.color[2]),
+            speed: edit.speed,
+            tune: edit.reactive_tune(),
+        });
+        let deadline = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left.max(Duration::from_millis(1))) {
+                Ok(Event::Toast { .. }) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl App {
+    /// Suit la vérification de mise à jour (thread de fond) et le téléchargement en cours.
+    fn poll_update(&mut self, _ctx: &egui::Context) {
+        use crate::update::UpdateState;
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some(info))) => {
+                    self.update_rx = None;
+                    self.update = UpdateState::Available(info);
+                }
+                Ok(Ok(None)) | Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.update_dl_rx {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.update_dl_rx = None;
+                    match crate::update::run(&path) {
+                        Ok(()) => {
+                            self.update = UpdateState::Launched(path);
+                            self.toast = Some(Toast {
+                                ok: true,
+                                text: "Mise à jour téléchargée : l'installateur va s'ouvrir.".into(),
+                                at: Instant::now(),
+                            });
+                        }
+                        Err(e) => self.update = UpdateState::Failed(e),
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.update_dl_rx = None;
+                    self.update = UpdateState::Failed(e);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_dl_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// Lance le téléchargement de la mise à jour dans un thread (l'interface reste fluide).
+    fn start_update_download(&mut self, ctx: &egui::Context, info: crate::update::ReleaseInfo) {
+        if self.update_dl_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_dl_rx = Some(rx);
+        self.update = crate::update::UpdateState::Downloading(info.clone());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::update::download(&info));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Bloc « mise à jour » du pied de barre latérale : n'apparaît que s'il y a quelque chose à faire.
+    fn update_footer(&mut self, ui: &mut Ui) {
+        use crate::update::UpdateState;
+        let mut download: Option<crate::update::ReleaseInfo> = None;
+        let mut relaunch: Option<std::path::PathBuf> = None;
+        match &self.update {
+            UpdateState::Available(info) => {
+                ui.add_space(8.0);
+                if update_button(ui, &format!("Mise à jour {} disponible", info.tag), "Installer maintenant") {
+                    download = Some(info.clone());
+                }
+            }
+            UpdateState::Downloading(_) => {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Téléchargement de la mise à jour…").size(11.5).color(ACCENT));
+            }
+            UpdateState::Launched(path) => {
+                ui.add_space(8.0);
+                if update_button(ui, "Mise à jour téléchargée", "Relancer l'installateur") {
+                    relaunch = Some(path.clone());
+                }
+            }
+            UpdateState::Failed(msg) => {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("Mise à jour impossible : {msg}")).size(11.0).color(WARN));
+            }
+            UpdateState::Idle => {}
+        }
+        if let Some(info) = download {
+            let ctx = ui.ctx().clone();
+            self.start_update_download(&ctx, info);
+        }
+        if let Some(path) = relaunch {
+            if let Err(e) = crate::update::run(&path) {
+                self.update = UpdateState::Failed(e);
+            }
+        }
+    }
+}
+impl App {
+    fn sidebar(&mut self, root: &mut Ui) {
+        egui::Panel::left("sidebar")
+            .resizable(false)
+            .exact_size(272.0)
+            .frame(
+                Frame::new()
+                    .fill(SIDEBAR_BG)
+                    .inner_margin(Margin { left: 18, right: 18, top: 22, bottom: 18 }),
+            )
+            .show(root, |ui| {
+                // Logo + titre.
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 11.0, ACCENT);
+                    bolt(ui.painter(), rect.center(), 24.0, BG);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(1.0);
+                        ui.label(RichText::new("RAZER LITE").size(17.0).strong().color(TEXT));
+                        ui.label(RichText::new("Contrôle local · sans Synapse").size(11.0).color(MUTED));
+                    });
+                });
+                ui.add_space(26.0);
+                section_label(ui, "APPAREILS");
+                ui.add_space(4.0);
+
+                let mut clicked: Option<u16> = None;
+                for def in KNOWN.iter() {
+                    let connected = self.present.contains(&def.pid);
+                    let subtitle = match def.kind {
+                        DeviceKind::Mouse => format!("Souris · {:04X}", def.pid),
+                        DeviceKind::Keyboard => format!("Clavier · {:04X}", def.pid),
+                    };
+                    if device_row(ui, def.name, &subtitle, connected, self.selected == def.pid).clicked() {
+                        clicked = Some(def.pid);
+                    }
+                    ui.add_space(6.0);
+                }
+                // Pseudo-appareil « Casque & micro » : volume / sourdine de Windows.
+                let audio_ok = matches!(&self.audio, Some(a) if matches!(&a.output, Some(Ok(_))));
+                if device_row(ui, "Casque & micro", "Audio Windows · volume", audio_ok, self.selected == HEADSET_ID).clicked() {
+                    clicked = Some(HEADSET_ID);
+                }
+                if let Some(pid) = clicked {
+                    self.selected = pid;
+                    // La carte « Profils » affiche les profils enregistrés sur disque pour cet appareil.
+                    self.profile_names = if pid == HEADSET_ID { Vec::new() } else { profiles::list(pid) };
+                    self.confirm_delete = None;
+                }
+
+                // Pied de sidebar, collé en bas.
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    // Pied de sidebar : version + état de la mise à jour.
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(format!("v{} · contrôle local, sans Synapse", crate::update::CURRENT)).size(11.0).color(MUTED));
+                    self.update_footer(ui);
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for label in ["Snap Tap · bientôt", "Macros · bientôt"] {
+                            Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, CARD_BORDER))
+                                .corner_radius(11.0)
+                                .inner_margin(Margin::symmetric(9, 3))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(label).size(11.0).color(MUTED));
+                                });
+                        }
+                    });
+                    ui.add_space(10.0);
+                    let sep = ui.available_rect_before_wrap();
+                    ui.painter().hline(sep.x_range(), sep.bottom(), Stroke::new(1.0, CARD_BORDER));
+                    ui.add_space(8.0);
+                });
+            });
+    }
+}
+
+// ---- Panneau principal ----
+
+impl App {
+    fn main_panel(&mut self, root: &mut Ui) {
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(Margin::same(26)))
+            .show(root, |ui| {
+                let pid = self.selected;
+                if pid == HEADSET_ID {
+                    self.headset_panel(ui);
+                    return;
+                }
+                let state = self.states.get(&pid).cloned();
+                let Some(state) = state else { return };
+                let def = state.def;
+
+                // En-tête.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(def.name).size(22.0).strong().color(TEXT));
+                    ui.add_space(4.0);
+                    let kind = match def.kind {
+                        DeviceKind::Mouse => "SOURIS",
+                        DeviceKind::Keyboard => "CLAVIER",
+                    };
+                    pill(ui, kind, TEXT_SOFT, CHIP_BG, CARD_BORDER);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Actualiser").size(12.5).color(TEXT_SOFT))
+                                    .fill(CHIP_BG)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(10.0),
+                            )
+                            .on_hover_text("Relire les réglages de l'appareil")
+                            .clicked()
+                        {
+                            self.profile_names = profiles::list(pid);
+                            self.send(Command::Refresh);
+                        }
+                        ui.add_space(4.0);
+                        if state.connected {
+                            pill(ui, "Connecté", ACCENT, ACCENT_DARK, ACCENT_BORDER);
+                        } else {
+                            pill(ui, "Non détecté", MUTED, CHIP_BG, CARD_BORDER);
+                        }
+                    });
+                });
+                ui.add_space(14.0);
+
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if !state.connected {
+                        self.disconnected_card(ui, def);
+                        return;
+                    }
+                    match def.kind {
+                        DeviceKind::Mouse => self.mouse_view(ui, &state, def),
+                        DeviceKind::Keyboard => self.keyboard_view(ui, &state, def),
+                    }
+                });
+            });
+    }
+
+    fn disconnected_card(&mut self, ui: &mut Ui, def: &DeviceDef) {
+        card(ui, |ui| {
+            ui.add_space(18.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Appareil non détecté").size(17.0).strong().color(TEXT));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Branchez ou rallumez « {} » puis relancez la recherche.",
+                        def.name
+                    ))
+                    .size(13.0)
+                    .color(MUTED),
+                );
+                ui.add_space(14.0);
+                if action_button(ui, "Rechercher", true) {
+                    self.send(Command::Refresh);
+                }
+            });
+            ui.add_space(18.0);
+        });
+    }
+
+    // -- Souris --
+    fn mouse_view(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        let avail = ui.available_width();
+        let battery_w = 262.0_f32.min(avail * 0.42).max(220.0);
+
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(battery_w);
+                self.battery_card(ui, state);
+            });
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                self.dpi_card(ui, state, def);
+            });
+        });
+        ui.add_space(10.0);
+        self.lighting_card(ui, state, def);
+        ui.add_space(10.0);
+        self.schema_card(ui, def);
+        ui.add_space(10.0);
+        ui.horizontal_top(|ui| {
+            let w = ui.available_width();
+            let left_w = (w * 0.44).clamp(280.0, 400.0);
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                self.stages_card(ui, state, def);
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                self.trigger_card(ui, state);
+            });
+        });
+        ui.add_space(10.0);
+        self.hypershift_card(ui, state);
+        ui.add_space(10.0);
+        self.side_buttons_card(ui, state);
+        ui.add_space(10.0);
+        self.profiles_card(ui, def);
+    }
+
+    /// Carte « VOTRE SOURIS » : photo réelle de la Basilisk V3 X HyperSpeed + repères numérotés.
+    /// Pour un autre produit (PID inconnu), le schéma vectoriel raffiné prend le relais.
+    /// Le repère du réglage survolé plus bas s'allume (et inversement, survoler un repère le nomme).
+    fn schema_card(&mut self, ui: &mut Ui, def: &DeviceDef) {
+        let prior = self.hover_hotspot.take();
+        let mut local: Option<u8> = None;
+        let photo = if self.photos && def.pid == crate::devices::BASILISK.pid { self.tex_mouse.clone() } else { None };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "VOTRE SOURIS");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Basilisk V3 X HyperSpeed · vue de dessus").size(11.0).color(MUTED));
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_top(|ui| {
+                local = match &photo {
+                    Some(tex) => mouse_photo(ui, tex, prior),
+                    None => mouse_schema(ui, prior),
+                };
+                ui.add_space(14.0);
+                mouse_legend(ui, local.or(prior));
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(match photo {
+                    Some(_) => "Photo produit © Razer · repères ajoutés par Razer Lite. Aucune image externe n'est requise : tout est intégré à l'application.",
+                    None => "Schéma vectoriel de secours (photo non disponible pour ce produit) · repères ajoutés par Razer Lite.",
+                })
+                .size(10.5)
+                .color(MUTED),
+            );
+        });
+        if local.or(prior).is_some() {
+            // Le survol des cartes situées plus bas est connu après le dessin du schéma :
+            // on redessine une image de plus pour que le repère suive tout de suite.
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Une ligne « libellé + liste d'actions » pour un bouton (couche 0 ou 1). Renvoie vrai si l'utilisateur la survole.
+    fn action_row(&mut self, ui: &mut Ui, label: &str, hint: &str, pid: u16, slot: &ButtonSlot, layer: u8, allow_hypershift: bool) -> bool {
+        let button = slot.id;
+        let map = if layer == 0 { slot.normal } else { slot.hyper };
+        let action = btn_action(&map);
+        let def_action = default_action(button, layer);
+        let selected_text = if action == def_action { default_label(button, layer) } else { action_label(action) };
+        // Largeurs adaptées à la place disponible (carte étroite ou colonne sur deux).
+        let avail = ui.available_width();
+        let label_w = if avail < 420.0 { 102.0 } else { 116.0 };
+        let combo_w = (avail - label_w - 10.0).clamp(120.0, 214.0);
+        let mut hovered = false;
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [label_w, 24.0],
+                egui::Label::new(RichText::new(label).size(12.5).color(TEXT_SOFT)).truncate(),
+            );
+            let resp = egui::ComboBox::from_id_salt(("btn_action", button, layer))
+                .width(combo_w)
+                .selected_text(RichText::new(selected_text).size(12.5))
+                .show_ui(ui, |ui| {
+                    for opt in action_options(button, layer, allow_hypershift) {
+                        let text = match opt {
+                            None => default_label(button, layer),
+                            Some(a) => action_label(a),
+                        };
+                        let sel = match opt {
+                            None => action == def_action,
+                            Some(a) => action == a && action != def_action,
+                        };
+                        if ui.selectable_label(sel, text).clicked() {
+                            let new_map = match opt {
+                                None => default_map(button, layer).unwrap_or(map),
+                                Some(a) => action_map(a, layer, &map),
+                            };
+                            if !new_map.same_action(&map) {
+                                self.send(Command::SetButtonMap { pid, button, layer, map: new_map });
+                            }
+                        }
+                    }
+                });
+            hovered = resp.response.hovered();
+        });
+        // Réglage fin d'une touche clavier : modificateur + touche.
+        if action == BtnAction::Key && map.id == 2 && map.len >= 2 {
+            let (mods, usage) = (map.data[0], map.data[1]);
+            let key_w = (avail - label_w - 4.0 - 70.0 - 14.0).clamp(84.0, 138.0);
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 4.0);
+                let mod_text = HID_MODS.iter().find(|(_, m)| *m == mods).map(|(n, _)| *n).unwrap_or("Perso");
+                egui::ComboBox::from_id_salt(("btn_mod", button, layer))
+                    .width(70.0)
+                    .selected_text(RichText::new(mod_text).size(12.0))
+                    .show_ui(ui, |ui| {
+                        for (name, m) in HID_MODS {
+                            if ui.selectable_label(mods == m, name).clicked() && m != mods {
+                                self.send(Command::SetButtonMap { pid, button, layer, map: ButtonMap::key(m, usage) });
+                            }
+                        }
+                    });
+                let key_text = HID_KEYS.iter().find(|(_, u)| *u == usage).map(|(n, _)| *n).unwrap_or("Autre touche");
+                egui::ComboBox::from_id_salt(("btn_key", button, layer))
+                    .width(key_w)
+                    .selected_text(RichText::new(key_text).size(12.0))
+                    .show_ui(ui, |ui| {
+                        for &(name, u) in HID_KEYS {
+                            if ui.selectable_label(usage == u, name).clicked() && u != usage {
+                                self.send(Command::SetButtonMap { pid, button, layer, map: ButtonMap::key(mods, u) });
+                            }
+                        }
+                    });
+            });
+        }
+        if !hint.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 4.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width((avail - label_w - 16.0).max(110.0));
+                    ui.label(RichText::new(hint).size(11.0).color(MUTED));
+                });
+            });
+        }
+        ui.add_space(6.0);
+        hovered
+    }
+
+    /// Carte « GÂCHETTE & HYPERSHIFT » : action de la gâchette multifonction (repère 6) et son rôle HyperShift.
+    fn trigger_card(&mut self, ui: &mut Ui, state: &DeviceState) {
+        let pid = state.def.pid;
+        let buttons = match &state.buttons {
+            Some(Ok(list)) => list.clone(),
+            Some(Err(e)) => {
+                card(ui, |ui| {
+                    section_label(ui, "GÂCHETTE & HYPERSHIFT");
+                    ui.add_space(4.0);
+                    error_line(ui, "Lecture impossible");
+                    ui.label(RichText::new(e).size(11.5).color(MUTED));
+                });
+                return;
+            }
+            None => return,
+        };
+        card(ui, |ui| {
+            section_label(ui, "GÂCHETTE & HYPERSHIFT");
+            ui.add_space(6.0);
+            let Some(slot) = buttons.iter().find(|b| b.id == 57).copied() else {
+                ui.label(RichText::new("Gâchette non détectée sur cet appareil.").size(12.0).color(MUTED));
+                return;
+            };
+            if self.action_row(ui, "Gâchette", "Quand vous l'appuyez (clic milieu par défaut).", pid, &slot, 0, true) {
+                self.hover_hotspot = Some(6);
+            }
+            if self.action_row(ui, "Rôle HyperShift", "Maintenue, elle active les actions secondaires.", pid, &slot, 1, false) {
+                self.hover_hotspot = Some(6);
+            }
+            if slot.hyper.is_hypershift() {
+                pill(ui, "HyperShift prêt", ACCENT, ACCENT_DARK, ACCENT_BORDER);
+            } else {
+                pill(ui, "HyperShift inactif", WARN, CHIP_BG, CARD_BORDER);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Choisissez « Par défaut (HyperShift) » ci-dessus pour que la gâchette active de nouveau les actions secondaires.")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            }
+        });
+    }
+
+    /// Carte « ACTIONS HYPERSHIFT » : ce que fait chaque bouton quand la gâchette est maintenue (couche 1).
+    fn hypershift_card(&mut self, ui: &mut Ui, state: &DeviceState) {
+        let pid = state.def.pid;
+        let buttons = match &state.buttons {
+            Some(Ok(list)) => list.clone(),
+            _ => return,
+        };
+        card(ui, |ui| {
+            section_label(ui, "ACTIONS HYPERSHIFT");
+            ui.label(RichText::new("Gâchette maintenue, chaque bouton exécute l'action choisie ici.").size(11.5).color(MUTED));
+            ui.add_space(8.0);
+            ui.columns(2, |cols| {
+                let left: [u8; 3] = [3, 4, 5];
+                let right: [u8; 3] = [96, 9, 10];
+                for (ci, ids) in [left, right].into_iter().enumerate() {
+                    for id in ids {
+                        let Some(slot) = buttons.iter().find(|b| b.id == id).copied() else { continue };
+                        if self.action_row(&mut cols[ci], Self::button_row_label(id), "", pid, &slot, 1, false) {
+                            self.hover_hotspot = Some(hotspot_of(id));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// Carte « BOUTONS LATÉRAUX » : action normale (couche 0) des boutons 4 et 5.
+    fn side_buttons_card(&mut self, ui: &mut Ui, state: &DeviceState) {
+        let pid = state.def.pid;
+        let buttons = match &state.buttons {
+            Some(Ok(list)) => list.clone(),
+            _ => return,
+        };
+        if !buttons.iter().any(|b| b.id == 4 || b.id == 5) {
+            return;
+        }
+        card(ui, |ui| {
+            section_label(ui, "BOUTONS LATÉRAUX · APPUI NORMAL");
+            ui.label(RichText::new("Quand la gâchette n'est pas maintenue (couche normale).").size(11.5).color(MUTED));
+            ui.add_space(8.0);
+            for id in [4u8, 5u8] {
+                let Some(slot) = buttons.iter().find(|b| b.id == id).copied() else { continue };
+                if self.action_row(ui, Self::button_row_label(id), "", pid, &slot, 0, false) {
+                    self.hover_hotspot = Some(hotspot_of(id));
+                }
+            }
+            ui.label(
+                RichText::new("Mémorisé dans la souris : tout fonctionne sans Razer Lite ouvert. « DPI momentané » baisse la sensibilité tant que le bouton est tenu.")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        });
+    }
+
+    fn battery_card(&mut self, ui: &mut Ui, state: &DeviceState) {
+        card(ui, |ui| {
+            section_label(ui, "BATTERIE");
+            ui.add_space(6.0);
+            let battery = state.battery.clone();
+            let charging = state.charging.clone().and_then(|r| r.ok()).unwrap_or(false);
+
+            let (fraction, color) = match &battery {
+                Some(Ok(p)) => {
+                    let c = if *p >= 40 {
+                        ACCENT
+                    } else if *p >= 15 {
+                        WARN
+                    } else {
+                        DANGER
+                    };
+                    (Some(*p as f32 / 100.0), c)
+                }
+                _ => (None, MUTED),
+            };
+
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.0);
+                let rect = gauge(ui, 130.0, fraction, color);
+                let p = ui.painter();
+                match &battery {
+                    Some(Ok(pct)) => {
+                        let text_pos = rect.center() + Vec2::new(0.0, if charging { -8.0 } else { 0.0 });
+                        p.text(
+                            text_pos,
+                            Align2::CENTER_CENTER,
+                            format!("{pct} %"),
+                            FontId::proportional(30.0),
+                            TEXT,
+                        );
+                        if charging {
+                            bolt(p, rect.center() + Vec2::new(0.0, 22.0), 16.0, ACCENT);
+                        }
+                    }
+                    Some(Err(_)) => {
+                        p.text(rect.center(), Align2::CENTER_CENTER, "—", FontId::proportional(30.0), MUTED);
+                    }
+                    None => {}
+                }
+            });
+            ui.add_space(10.0);
+            match (&battery, &state.charging) {
+                (Some(Ok(_)), Some(Ok(true))) => {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("En charge").size(13.0).strong().color(ACCENT));
+                    });
+                }
+                (Some(Ok(_)), _) => {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Sur batterie").size(13.0).color(TEXT_SOFT));
+                    });
+                }
+                (Some(Err(e)), _) => {
+                    error_line(ui, "Lecture impossible");
+                    ui.label(RichText::new(e).size(11.5).color(MUTED));
+                }
+                _ => {}
+            }
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                if matches!(battery, Some(Err(_))) && action_button(ui, "Réessayer", false) {
+                    self.send(Command::Refresh);
+                }
+            });
+        });
+    }
+
+    fn dpi_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        let pid = def.pid;
+        let max = def.dpi_max.max(100);
+        let dpi = state.dpi.clone();
+        let polling = state.polling.clone();
+        let mut edit = self.edit(pid).clone();
+
+        card(ui, |ui| {
+            section_label(ui, "SENSIBILITÉ (DPI)");
+            ui.add_space(4.0);
+
+            match &dpi {
+                Some(Ok((x, y))) => {
+                    ui.horizontal(|ui| {
+                        let shown = if edit.link_xy {
+                            format!("{}", edit.dpi_x)
+                        } else {
+                            format!("{} × {}", edit.dpi_x, edit.dpi_y)
+                        };
+                        ui.label(RichText::new(shown).size(32.0).strong().color(TEXT));
+                        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                            ui.add_space(3.0);
+                            ui.label(RichText::new("DPI").size(12.0).color(MUTED).strong());
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if *x != edit.dpi_x || *y != edit.dpi_y {
+                                ui.label(RichText::new(format!("appareil : {x} × {y}")).size(11.5).color(MUTED));
+                            }
+                        });
+                    });
+                    let _ = (x, y);
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new("— DPI").size(28.0).strong().color(MUTED));
+                    error_line(ui, "Lecture impossible");
+                    ui.label(RichText::new(e).size(11.5).color(MUTED));
+                    ui.add_space(4.0);
+                }
+                None => {
+                    ui.label(RichText::new("…").size(28.0).color(MUTED));
+                }
+            }
+
+            ui.add_space(8.0);
+            let mut changed = false;
+            if edit.link_xy {
+                let r = ui.add(
+                    egui::Slider::new(&mut edit.dpi_x, 100..=max)
+                        .logarithmic(true)
+                        .trailing_fill(true)
+                        .show_value(false),
+                );
+                changed |= r.changed();
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    edit.dpi_y = edit.dpi_x;
+                    edit.dpi_dirty = false;
+                    self.send(Command::SetDpi { pid, x: edit.dpi_x, y: edit.dpi_x });
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("X").size(12.0).color(MUTED));
+                    let r = ui.add(egui::Slider::new(&mut edit.dpi_x, 100..=max).logarithmic(true).trailing_fill(true).show_value(false));
+                    changed |= r.changed();
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        edit.dpi_dirty = false;
+                        self.send(Command::SetDpi { pid, x: edit.dpi_x, y: edit.dpi_y });
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Y").size(12.0).color(MUTED));
+                    let r = ui.add(egui::Slider::new(&mut edit.dpi_y, 100..=max).logarithmic(true).trailing_fill(true).show_value(false));
+                    changed |= r.changed();
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        edit.dpi_dirty = false;
+                        self.send(Command::SetDpi { pid, x: edit.dpi_x, y: edit.dpi_y });
+                    }
+                });
+            }
+            if changed {
+                edit.dpi_dirty = true;
+            }
+
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut edit.link_xy, RichText::new("Lier X et Y").size(12.5).color(TEXT_SOFT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("max {max}")).size(11.5).color(MUTED));
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for preset in DPI_PRESETS {
+                    if preset > max {
+                        continue;
+                    }
+                    let selected = edit.link_xy && edit.dpi_x == preset;
+                    if chip(ui, &preset.to_string(), selected) {
+                        edit.dpi_x = preset;
+                        edit.dpi_y = preset;
+                        edit.dpi_dirty = false;
+                        self.send(Command::SetDpi { pid, x: preset, y: preset });
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            let sep_rect = ui.available_rect_before_wrap();
+            ui.painter().hline(sep_rect.x_range(), sep_rect.top(), Stroke::new(1.0, CARD_BORDER));
+            ui.add_space(10.0);
+
+            section_label(ui, "TAUX DE SONDAGE");
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                match &polling {
+                    Some(Ok(current)) => {
+                        for hz in [125u16, 500, 1000] {
+                            if chip(ui, &format!("{hz} Hz"), *current == hz) {
+                                self.send(Command::SetPolling { pid, hz });
+                            }
+                        }
+                    }
+                    Some(Err(e)) => {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(300.0);
+                            error_line(ui, "Lecture impossible");
+                            ui.label(RichText::new(e).size(11.5).color(MUTED));
+                        });
+                    }
+                    None => {}
+                }
+            });
+        });
+        self.edits.insert(pid, edit);
+    }
+
+    fn stages_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        let pid = def.pid;
+        let max = def.dpi_max.max(100);
+        // Toujours repartir de l'état courant : la carte d'éclairage vient d'enregistrer le sien.
+        let mut edit = self.edit(pid).clone();
+        let mut apply = false;
+
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "ÉTAGES DPI");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if edit.stages_dirty { "Appliquer" } else { "Réappliquer" };
+                    if action_button(ui, label, edit.stages_dirty) {
+                        apply = true;
+                    }
+                });
+            });
+            ui.label(RichText::new("Le bouton DPI physique change d'étage.").size(11.5).color(MUTED));
+            ui.add_space(4.0);
+            match &state.stages {
+                Some(Ok(_)) if !edit.stages.is_empty() => {
+                    ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    for stage in edit.stages.iter_mut() {
+                        // Le firmware renvoie le numéro d'étage (champ « index », 1 à 5), pas sa position.
+                        let stage_index = stage.index;
+                        let active = stage_index == edit.active_stage;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .radio(active, format!("#{stage_index}"))
+                                .on_hover_text("Étage actif")
+                                .clicked()
+                            {
+                                edit.active_stage = stage_index;
+                                edit.stages_dirty = true;
+                            }
+                            let mut x = stage.x;
+                            let r = ui.add(
+                                egui::DragValue::new(&mut x)
+                                    .range(100..=max)
+                                    .speed(10.0)
+                                    .suffix(" dpi"),
+                            );
+                            if r.changed() {
+                                stage.x = x;
+                                stage.y = x;
+                                edit.stages_dirty = true;
+                            }
+                        });
+                    }
+                    });
+                }
+                Some(Err(e)) => {
+                    error_line(ui, "Lecture impossible");
+                    ui.label(RichText::new(e).size(11.5).color(MUTED));
+                }
+                _ => {
+                    ui.label(RichText::new("Chargement…").size(12.5).color(MUTED));
+                }
+            }
+        });
+
+        if apply {
+            let stages = edit.stages.clone();
+            self.send(Command::SetDpiStages { pid, active: edit.active_stage, stages });
+            edit.stages_dirty = false;
+        }
+        self.edits.insert(pid, edit);
+    }
+
+    /// Libellé d'un bouton de la souris dans les cartes d'actions.
+    fn button_row_label(button: u8) -> &'static str {
+        match button {
+            3 => "Clic molette",
+            4 => "Bouton 4 arrière",
+            5 => "Bouton 5 avant",
+            57 => "Gâchette",
+            96 => "Bouton DPI",
+            9 => "Molette haut",
+            10 => "Molette bas",
+            _ => "Bouton",
+        }
+    }
+
+    // -- Profils JSON --
+    /// Construit un profil à partir du réglage affiché (état de l'appareil + édition en cours).
+    fn snapshot_profile(&mut self, pid: u16, name: &str) -> Profile {
+        let mut p = Profile::new(name);
+        let Some(state) = self.states.get(&pid).cloned() else { return p };
+        let edit = self.edits.get(&pid).cloned().unwrap_or_else(Edit::new);
+        if let Some(Ok((x, y))) = &state.dpi {
+            p.dpi_x = Some(*x);
+            p.dpi_y = Some(*y);
+        }
+        if let Some(Ok((_, stages))) = &state.stages {
+            let list = if edit.stages.is_empty() { stages.clone() } else { edit.stages.clone() };
+            if !list.is_empty() {
+                p.stages = Some(profiles::stages_to_cfg(&list));
+                p.active_stage = Some(edit.active_stage.max(1));
+            }
+        }
+        if let Some(Ok(hz)) = &state.polling {
+            p.poll_hz = Some(*hz);
+        }
+        if let Some(Ok(b)) = &state.brightness {
+            p.brightness = Some(*b);
+        }
+        // Effet : le réactif logiciel s'il tourne sur le clavier, sinon l'effet choisi.
+        p.effect = Some(if state.reactive { "reactive".to_string() } else { edit.effect.key().to_string() });
+        p.color = Some(edit.color);
+        p.speed = Some(edit.speed);
+        if let Some(Ok(buttons)) = &state.buttons {
+            for slot in buttons {
+                if matches!(slot.id, 3 | 4 | 5 | 57 | 96 | 9 | 10) {
+                    p.buttons.push(ButtonCfg::from_map(slot.id, 0, &slot.normal));
+                }
+                // Couche HyperShift : tout sauf la gâchette elle-même (son rôle HyperShift reste en place).
+                if matches!(slot.id, 3 | 4 | 5 | 96 | 9 | 10) {
+                    p.buttons.push(ButtonCfg::from_map(slot.id, 1, &slot.hyper));
+                } else if slot.id == 57 && !slot.hyper.is_hypershift() {
+                    p.buttons.push(ButtonCfg::from_map(slot.id, 1, &slot.hyper));
+                }
+            }
+        }
+        p.reactive_speed = Some(edit.reactive_speed);
+        p.reactive_bloom = Some(edit.reactive_bloom);
+        p
+    }
+
+    /// Recopie un profil appliqué dans les champs d'édition de l'interface (pour que l'affichage suive tout de suite).
+    fn adopt_profile_in_edit(&mut self, pid: u16, p: &Profile) {
+        let edit = self.edits.entry(pid).or_insert_with(Edit::new);
+        if let Some(x) = p.dpi_x {
+            edit.dpi_x = x;
+            edit.dpi_y = p.dpi_y.unwrap_or(x);
+            edit.dpi_dirty = false;
+        }
+        if let Some(cfgs) = &p.stages {
+            if !cfgs.is_empty() {
+                edit.stages = cfgs
+                    .iter()
+                    .enumerate()
+                    .take(5)
+                    .map(|(i, s)| DpiStage { index: i as u8 + 1, x: s.x, y: s.y })
+                    .collect();
+                edit.active_stage = p.active_stage.unwrap_or(1).clamp(1, edit.stages.len() as u8);
+                edit.stages_dirty = false;
+            }
+        }
+        if let Some(eff) = p.effect() {
+            edit.effect = eff;
+            edit.color_dirty = false;
+        }
+        if let Some(c) = p.color {
+            edit.color = c;
+        }
+        if let Some(s) = p.speed {
+            edit.speed = s;
+        }
+        if let Some(b) = p.brightness {
+            edit.brightness = b;
+            edit.bright_dirty = false;
+        }
+        if let Some(s) = p.reactive_speed {
+            edit.reactive_speed = s.clamp(1, 4);
+        }
+        if let Some(b) = p.reactive_bloom {
+            edit.reactive_bloom = b.min(100);
+        }
+    }
+
+    /// Carte « PROFILS » : enregistrer le réglage actuel, appliquer ou supprimer un profil JSON.
+    fn profiles_card(&mut self, ui: &mut Ui, def: &DeviceDef) {
+        let pid = def.pid;
+        let names = self.profile_names.clone();
+        let last = profiles::last_name(pid);
+        let mut op: Option<ProfileOp> = None;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "PROFILS");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{} enregistré(s) · %APPDATA%\\RazerLite\\profiles", names.len())).size(11.0).color(MUTED));
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Un profil mémorise les réglages de cet appareil : DPI, étages, sondage, éclairage, boutons (couche normale et HyperShift) et réglages du réactif. Le dernier profil appliqué est ré-appliqué tout seul au démarrage.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_profile_name)
+                        .hint_text("Ex. Bureau, Jeu, Nuit")
+                        .desired_width(240.0)
+                        .char_limit(profiles::MAX_NAME),
+                );
+                if action_button(ui, "Enregistrer le réglage actuel", true) {
+                    op = Some(ProfileOp::Save);
+                }
+            });
+            ui.add_space(6.0);
+            if names.is_empty() {
+                ui.label(RichText::new("Aucun profil pour cet appareil pour l'instant.").size(12.0).color(MUTED));
+            } else {
+                for name in &names {
+                    ui.horizontal(|ui| {
+                        let is_last = last.as_deref().map(|l| l.eq_ignore_ascii_case(name)).unwrap_or(false);
+                        ui.label(RichText::new(name).size(13.0).color(TEXT).strong());
+                        if is_last {
+                            pill(ui, "Dernier choisi", ACCENT, ACCENT_DARK, ACCENT_BORDER);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(ui, "Supprimer", false) {
+                                op = Some(ProfileOp::Delete(name.clone()));
+                            }
+                            if action_button(ui, "Appliquer", false) {
+                                op = Some(ProfileOp::Apply(name.clone()));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+        match op {
+            Some(ProfileOp::Save) => {
+                let name = self.new_profile_name.trim().to_string();
+                match profiles::valid_name(&name) {
+                    Ok(clean) => {
+                        let p = self.snapshot_profile(pid, &clean);
+                        match profiles::save(pid, &p) {
+                            Ok(()) => {
+                                self.new_profile_name.clear();
+                                self.profile_names = profiles::list(pid);
+                                self.toast = Some(Toast { ok: true, text: format!("Profil « {clean} » enregistré"), at: Instant::now() });
+                            }
+                            Err(e) => self.toast = Some(Toast { ok: false, text: format!("Échec : {e}"), at: Instant::now() }),
+                        }
+                    }
+                    Err(e) => self.toast = Some(Toast { ok: false, text: e, at: Instant::now() }),
+                }
+            }
+            Some(ProfileOp::Apply(name)) => match profiles::load(pid, &name) {
+                Ok(p) => {
+                    self.adopt_profile_in_edit(pid, &p);
+                    self.send(Command::ApplyProfile { pid, profile: p });
+                }
+                Err(e) => self.toast = Some(Toast { ok: false, text: e, at: Instant::now() }),
+            },
+            Some(ProfileOp::Delete(name)) => {
+                // Un profil supprimé ne revient pas : on demande confirmation.
+                self.confirm_delete = Some(name);
+            }
+            None => {}
+        }
+    }
+
+    /// Petite fenêtre de confirmation avant de supprimer un profil.
+    fn confirm_delete_modal(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.confirm_delete.clone() else { return };
+        let pid = self.selected;
+        let mut close = false;
+        let mut confirmed = false;
+        egui::Window::new("Supprimer le profil")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(Frame::new().fill(CARD).stroke(Stroke::new(1.0, CARD_BORDER)).corner_radius(16.0).inner_margin(Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(330.0);
+                ui.label(RichText::new(format!("Supprimer définitivement le profil « {name} » ?")).size(13.5).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Les réglages actuels de l'appareil ne changent pas.").size(12.0).color(MUTED));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "Supprimer", true) {
+                        confirmed = true;
+                        close = true;
+                    }
+                    if action_button(ui, "Annuler", false) {
+                        close = true;
+                    }
+                });
+            });
+        if confirmed {
+            match profiles::delete(pid, &name) {
+                Ok(()) => {
+                    self.profile_names = profiles::list(pid);
+                    self.toast = Some(Toast { ok: true, text: format!("Profil « {name} » supprimé"), at: Instant::now() });
+                }
+                Err(e) => self.toast = Some(Toast { ok: false, text: format!("Échec : {e}"), at: Instant::now() }),
+            }
+        }
+        if close {
+            self.confirm_delete = None;
+        }
+    }
+
+    // -- Casque & micro (audio Windows) --
+    /// Panneau principal de la vue « Casque & micro » : volume et sourdine du casque et du micro par défaut de Windows.
+    fn headset_panel(&mut self, ui: &mut Ui) {
+        let audio_ok = matches!(&self.audio, Some(a)
+            if matches!(&a.output, Some(Ok(_))) || matches!(&a.input, Some(Ok(_))));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Casque & micro").size(22.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            pill(ui, "AUDIO WINDOWS", TEXT_SOFT, CHIP_BG, CARD_BORDER);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Actualiser").size(12.5).color(TEXT_SOFT))
+                            .fill(CHIP_BG)
+                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                            .corner_radius(10.0),
+                    )
+                    .on_hover_text("Relire le volume et la sourdine de Windows")
+                    .clicked()
+                {
+                    self.send(Command::Refresh);
+                }
+                ui.add_space(4.0);
+                if audio_ok {
+                    pill(ui, "Connecté", ACCENT, ACCENT_DARK, ACCENT_BORDER);
+                } else {
+                    pill(ui, "Non détecté", MUTED, CHIP_BG, CARD_BORDER);
+                }
+            });
+        });
+        ui.add_space(14.0);
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.headset_view(ui);
+        });
+    }
+
+    /// Vue « Casque & micro » : volume / sourdine de la sortie et du micro par défaut de Windows.
+    fn headset_view(&mut self, ui: &mut Ui) {
+        let audio = self.audio.clone();
+        if audio.is_none() {
+            card(ui, |ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Lecture de l'audio Windows…").size(13.0).color(MUTED));
+                ui.add_space(8.0);
+            });
+            return;
+        }
+        let audio = audio.unwrap();
+
+        card(ui, |ui| {
+            section_label(ui, "CASQUE · SORTIE AUDIO");
+            ui.add_space(6.0);
+            match &audio.output {
+                Some(Ok(ep)) => {
+                    let name = ep.name.clone();
+                    ui.label(RichText::new(name).size(13.0).color(TEXT_SOFT));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Volume").size(12.5).color(TEXT_SOFT));
+                        let r = ui.add(
+                            egui::Slider::new(&mut self.audio_vol[0], 0.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(true)
+                                .custom_formatter(|v, _| format!("{} %", (v * 100.0).round() as u32)),
+                        );
+                        ui.label(RichText::new(format!("{} %", (self.audio_vol[0] * 100.0).round() as u32)).size(14.0).strong().color(TEXT));
+                        self.audio_dragging[0] = r.dragged();
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            self.audio_dragging[0] = false;
+                            self.send(Command::SetVolume { input: false, volume: self.audio_vol[0] });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let muted = self.audio_mute[0];
+                    if chip(ui, if muted { "Son coupé · rétablir" } else { "Couper le son du casque" }, muted) {
+                        self.audio_mute[0] = !muted;
+                        self.send(Command::SetMute { input: false, mute: !muted });
+                    }
+                }
+                Some(Err(e)) => {
+                    error_line(ui, "Aucune sortie audio contrôlable");
+                    ui.label(RichText::new(e).size(11.5).color(MUTED));
+                }
+                None => {}
+            }
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
+            section_label(ui, "MICRO · ENTRÉE AUDIO");
+            ui.add_space(6.0);
+            match &audio.input {
+                Some(Ok(ep)) => {
+                    let name = ep.name.clone();
+                    ui.label(RichText::new(name).size(13.0).color(TEXT_SOFT));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Volume").size(12.5).color(TEXT_SOFT));
+                        let r = ui.add(
+                            egui::Slider::new(&mut self.audio_vol[1], 0.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(true)
+                                .custom_formatter(|v, _| format!("{} %", (v * 100.0).round() as u32)),
+                        );
+                        ui.label(RichText::new(format!("{} %", (self.audio_vol[1] * 100.0).round() as u32)).size(14.0).strong().color(TEXT));
+                        self.audio_dragging[1] = r.dragged();
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            self.audio_dragging[1] = false;
+                            self.send(Command::SetVolume { input: true, volume: self.audio_vol[1] });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let muted = self.audio_mute[1];
+                    if chip(ui, if muted { "Micro coupé · réactiver" } else { "Couper le micro" }, muted) {
+                        self.audio_mute[1] = !muted;
+                        self.send(Command::SetMute { input: true, mute: !muted });
+                    }
+                }
+                Some(Err(e)) => {
+                    error_line(ui, "Aucune entrée micro contrôlable");
+                    ui.label(RichText::new(e).size(11.5).color(MUTED));
+                }
+                None => {}
+            }
+        });
+        ui.add_space(10.0);
+
+        card(ui, |ui| {
+            section_label(ui, "BASSES, ÉGALISEUR ET RÉGLAGES AVANCÉS");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Le volume et la sourdine ci-dessus pilotent le casque et le micro par défaut de Windows, quel que soit le modèle. Les basses, l'égaliseur et le mode « jeu / film / musique » dépendent du pilote du casque : ils se règlent dans Realtek Audio Console (ou l'application du fabricant) ou dans les réglages Windows.")
+                    .size(12.5)
+                    .color(TEXT_SOFT),
+            );
+            ui.add_space(8.0);
+            if action_button(ui, "Ouvrir les réglages audio de Windows", false) {
+                let _ = std::process::Command::new("control.exe").arg("mmsys.cpl").spawn();
+            }
+        });
+    }
+
+    // -- Éclairage (commun souris / clavier) --
+    fn lighting_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        let pid = def.pid;
+        let mut edit = self.edit(pid).clone();
+        let brightness = state.brightness.clone();
+
+        card(ui, |ui| {
+            section_label(ui, "ÉCLAIRAGE RGB");
+            ui.add_space(8.0);
+
+            // Effets.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for effect in Effect::all() {
+                    let selected = edit.effect == effect;
+                    if chip(ui, effect.label(), selected) {
+                        edit.effect = effect;
+                        edit.color_dirty = false;
+                        self.send(Command::SetEffect {
+                            pid,
+                            effect,
+                            rgb: (edit.color[0], edit.color[1], edit.color[2]),
+                            speed: edit.speed,
+                        });
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
+            // Couleur + vitesse.
+            if edit.uses_color() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.label(RichText::new("Couleur").size(12.5).color(TEXT_SOFT));
+                    ui.add_space(4.0);
+                    let current = (edit.color[0], edit.color[1], edit.color[2]);
+                    for c in SWATCHES {
+                        if swatch(ui, c, current == c) {
+                            edit.color = [c.0, c.1, c.2];
+                            edit.color_dirty = false;
+                            self.send(Command::SetEffect {
+                                pid,
+                                effect: edit.effect,
+                                rgb: c,
+                                speed: edit.speed,
+                            });
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let picker = egui::color_picker::color_edit_button_srgb(ui, &mut edit.color);
+                    if picker.changed() {
+                        edit.color_dirty = true;
+                    }
+                    let hex = format!("#{:02X}{:02X}{:02X}", edit.color[0], edit.color[1], edit.color[2]);
+                    ui.label(RichText::new(hex).size(12.0).color(MUTED).monospace());
+                    if edit.color_dirty {
+                        let rgb = (edit.color[0], edit.color[1], edit.color[2]);
+                        if action_button(ui, "Appliquer la couleur", true) {
+                            edit.color_dirty = false;
+                            self.send(Command::SetEffect { pid, effect: edit.effect, rgb, speed: edit.speed });
+                        }
+                    }
+                });
+                if edit.effect == Effect::Reactive {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Vitesse").size(12.5).color(TEXT_SOFT));
+                        let r = ui.add(egui::Slider::new(&mut edit.speed, 1..=4).trailing_fill(true).show_value(false));
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            self.send(Command::SetEffect {
+                                pid,
+                                effect: edit.effect,
+                                rgb: (edit.color[0], edit.color[1], edit.color[2]),
+                                speed: edit.speed,
+                            });
+                        }
+                        ui.label(RichText::new(["", "Lente", "Douce", "Rapide", "Très rapide"][edit.speed.clamp(1, 4) as usize]).size(12.0).color(MUTED));
+                    });
+                }
+            } else {
+                ui.label(
+                    RichText::new(match edit.effect {
+                        Effect::None => "Le rétroéclairage est éteint.",
+                        Effect::Spectrum => "Le spectre fait défiler toutes les couleurs automatiquement.",
+                        _ => "La vague traverse le rétroéclairage en continu.",
+                    })
+                    .size(12.5)
+                    .color(MUTED),
+                );
+            }
+
+            ui.add_space(10.0);
+            let sep_rect = ui.available_rect_before_wrap();
+            ui.painter().hline(sep_rect.x_range(), sep_rect.top(), Stroke::new(1.0, CARD_BORDER));
+            ui.add_space(10.0);
+
+            // Luminosité.
+            match &brightness {
+                Some(Ok(_)) => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Luminosité").size(12.5).color(TEXT_SOFT));
+                        let r = ui.add(
+                            egui::Slider::new(&mut edit.brightness, 0..=255)
+                                .trailing_fill(true)
+                                .show_value(false)
+                                .custom_formatter(|v, _| format!("{} %", (v * 100.0 / 255.0).round() as u32)),
+                        );
+                        ui.label(
+                            RichText::new(format!("{} %", (edit.brightness as f32 * 100.0 / 255.0).round() as u32))
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        if r.changed() {
+                            edit.bright_dirty = true;
+                        }
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            edit.bright_dirty = false;
+                            self.send(Command::SetBrightness { pid, value: edit.brightness });
+                        }
+                    });
+                }
+                Some(Err(e)) => {
+                    error_line(ui, "Luminosité : lecture impossible");
+                    ui.label(RichText::new(e).size(11.5).color(MUTED));
+                }
+                None => {}
+            }
+        });
+        self.edits.insert(pid, edit);
+    }
+
+    // -- Clavier --
+    fn keyboard_view(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        self.lighting_card(ui, state, def);
+        ui.add_space(10.0);
+
+        // Photo réelle du clavier, avec les lettres AZERTY superposées et l'aperçu en direct de
+        // l'image envoyée au clavier quand le réactif tourne.
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "VOTRE CLAVIER · AZERTY");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if state.reactive && self.live_frame.is_some() {
+                        pill(ui, "APERÇU EN DIRECT", ACCENT, ACCENT_DARK, ACCENT_BORDER);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            if state.reactive {
+                ui.label(
+                    RichText::new("Les touches s'allument comme sur votre clavier : appuyez, martelez une touche et regardez la couleur se diffuser autour.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Disposition réelle du Huntsman Mini. Activez le réactif ci-dessous pour voir le clavier s'éclairer ici, en direct.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
+            ui.add_space(8.0);
+            let frame = if state.reactive { self.live_frame.as_ref() } else { None };
+            let photo = if self.photos { self.tex_kb.clone() } else { None };
+            match &photo {
+                Some(tex) => keyboard_photo(ui, tex, frame),
+                None => keyboard_schema(ui, frame),
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(match photo {
+                    Some(_) => "Photo produit © Razer (clavier QWERTY d'origine) · lettres AZERTY et aperçu en direct ajoutés par Razer Lite.",
+                    None => "Schéma vectoriel de secours (photo non disponible pour ce produit).",
+                })
+                .size(10.5)
+                .color(MUTED),
+            );
+        });
+        ui.add_space(10.0);
+
+        self.reactive_card(ui, state, def);
+        ui.add_space(10.0);
+        self.profiles_card(ui, def);
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "SNAP TAP");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    pill(ui, "Bientôt", MUTED, CHIP_BG, CARD_BORDER);
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Le Huntsman Mini ne gère pas le Snap Tap dans son firmware : il faudra une émulation logicielle. En attendant, gardez Synapse pour cette fonction.",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+        });
+    }
+
+    // -- Réactif logiciel (clavier) --
+    fn reactive_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
+        let pid = def.pid;
+        let active = state.reactive;
+        let mut edit = self.edit(pid).clone();
+        edit.reactive_speed = edit.reactive_speed.clamp(1, 4);
+        edit.reactive_bloom = edit.reactive_bloom.min(100);
+        let restore = (edit.effect, (edit.color[0], edit.color[1], edit.color[2]), edit.speed);
+        let mut toggle = false;
+        let mut changed = false;
+
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "RÉACTIF LOGICIEL");
+                // Hauteur bornée : le bouton est dessiné ET cliquable au même endroit, sur la ligne du titre.
+                let row_w = ui.available_width();
+                ui.allocate_ui_with_layout(Vec2::new(row_w, 34.0), Layout::right_to_left(Align::Center), |ui| {
+                    if active {
+                        if action_button(ui, "Désactiver", false) {
+                            toggle = true;
+                        }
+                    } else if action_button(ui, "Activer", true) {
+                        toggle = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            if active {
+                ui.label(
+                    RichText::new("Activé : tapez sur le clavier. Chaque appui allume la touche d'une couleur ; plus vous martelez la même touche, plus elle monte jusqu'à 100 % et diffuse sa couleur sur les touches voisines, puis tout s'éteint doucement.")
+                        .size(12.5)
+                        .color(TEXT_SOFT),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Choisir un autre effet ci-dessus ou « Désactiver » remet l'effet précédent. La frappe n'est jamais bloquée ni modifiée.")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Chaque appui allume la touche d'une couleur ; la répéter fait monter la luminosité jusqu'à 100 % et diffuse la couleur en halo sur les touches voisines, puis tout s'éteint doucement. Remplace l'effet choisi ci-dessus pendant l'activation et s'affiche en direct dans le schéma.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+            }
+            ui.add_space(10.0);
+
+            // Vitesse de réaction (1 = lente, 4 = très rapide).
+            let speed_labels = ["", "Lente", "Douce", "Rapide", "Très rapide"];
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [150.0, 24.0],
+                    egui::Label::new(RichText::new("Vitesse").size(12.5).color(TEXT_SOFT)),
+                );
+                let r = ui.add(
+                    egui::Slider::new(&mut edit.reactive_speed, 1..=4)
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
+                ui.add_sized(
+                    [96.0, 24.0],
+                    egui::Label::new(
+                        RichText::new(speed_labels[edit.reactive_speed as usize])
+                            .size(12.0)
+                            .color(MUTED),
+                    ),
+                );
+                if r.changed() {
+                    changed = true;
+                }
+            });
+            // Intensité du halo qui se diffuse sur les touches voisines.
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [150.0, 24.0],
+                    egui::Label::new(RichText::new("Halo sur les voisines").size(12.5).color(TEXT_SOFT)),
+                );
+                let r = ui.add(
+                    egui::Slider::new(&mut edit.reactive_bloom, 0..=100)
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
+                ui.add_sized(
+                    [96.0, 24.0],
+                    egui::Label::new(
+                        RichText::new(format!("{} %", edit.reactive_bloom))
+                            .size(12.0)
+                            .color(MUTED),
+                    ),
+                );
+                if r.changed() {
+                    changed = true;
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Le halo suit la couleur de la touche frappée ; à 0 %, seule la touche appuyée s'allume.")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        });
+
+        let new_tune = ReactiveTune { speed: edit.reactive_speed, bloom: edit.reactive_bloom };
+        self.edits.insert(pid, edit);
+        if changed && active {
+            // Appliqué tout de suite : le prochain aperçu en direct utilise les nouveaux réglages.
+            self.send(Command::SetReactiveTune { tune: new_tune });
+        }
+        if toggle {
+            self.send(Command::SetReactive {
+                pid,
+                on: !active,
+                restore: restore.0,
+                rgb: restore.1,
+                speed: restore.2,
+                tune: new_tune,
+            });
+        }
+    }
+
+    // -- Toast flottant --
+    fn toast_layer(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &self.toast else { return };
+        let elapsed = toast.at.elapsed();
+        let alpha = if elapsed > Duration::from_millis(3500) {
+            (1.0 - (elapsed - Duration::from_millis(3500)).as_secs_f32() / 0.5).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (bar, bg, border) = if toast.ok {
+            (ACCENT, Color32::from_rgb(0x11, 0x22, 0x14), ACCENT_BORDER)
+        } else {
+            (DANGER, Color32::from_rgb(0x2A, 0x14, 0x14), Color32::from_rgb(0x7A, 0x2E, 0x2E))
+        };
+        egui::Area::new(egui::Id::new("toast"))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-26.0, -22.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(12.0)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, bar);
+                            ui.label(RichText::new(&toast.text).size(13.0).color(TEXT));
+                        });
+                    });
+            });
+    }
+}
+
