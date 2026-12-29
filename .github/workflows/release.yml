@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version à publier (ex. 0.4.1)"
+        description: "Version à publier (ex. 0.4.2)"
         required: true
-        default: "0.4.0"
+        default: "0.4.1"
 
 permissions:
   contents: write
@@ -108,8 +108,11 @@ jobs:
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
 
+            ### Nouveautés de la v0.4.1
+            - **Mise à jour automatique, en remplacement de l'ancienne version** : « Installer maintenant » lance l'installateur en mode silencieux ; l'ancienne version est remplacée sur place dans le même dossier (après l'autorisation administrateur de Windows), l'installateur téléchargé est effacé et la nouvelle version est relancée automatiquement. En cas de refus de l'autorisation, Razer-Rust reste ouvert et l'explique.
+
             ### Nouveautés de la v0.4.0
-            - **Mises à jour depuis l'application** : le pied de la barre latérale indique si Razer-Rust est à jour (« À jour · vX.Y.Z ») et permet de vérifier à nouveau à tout moment. Quand une version plus récente est publiée, « Installer maintenant » la télécharge, lance l'installateur ; Razer-Rust se ferme pour être remplacé et l'installateur relance la nouvelle version.
+            - **Mises à jour depuis l'application** : le pied de la barre latérale indique si Razer-Rust est à jour (« À jour · vX.Y.Z ») et permet de vérifier à nouveau à tout moment. Quand une version plus récente est publiée, « Installer maintenant » la télécharge et l'installe automatiquement : Razer-Rust se ferme, l'ancienne version est **remplacée sur place** dans le même dossier (après l'autorisation administrateur de Windows), l'installateur téléchargé est effacé, puis la nouvelle version est relancée.
             - **Razer-Rust reste actif en arrière-plan** : la croix de la fenêtre ne quitte plus l'application, elle la replie près de l'horloge (icône dans la zone de notification). Le réactif, le Snap Tap et les macros continuent de fonctionner.
               - Clic gauche sur l'icône (ou relance de l'exécutable) : la fenêtre revient au premier plan.
               - Clic droit sur l'icône : « Ouvrir Razer-Rust » ou « Quitter Razer-Rust » pour arrêter vraiment l'application.

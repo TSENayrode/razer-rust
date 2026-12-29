@@ -1,9 +1,9 @@
 ; Installateur Windows de Razer-Rust (Inno Setup 6).
-; Compilé par GitHub Actions : ISCC.exe /DMyAppVersion=0.4.0 installer\razer-rust.iss
+; Compilé par GitHub Actions : ISCC.exe /DMyAppVersion=0.4.1 installer\razer-rust.iss
 ; Produit dist\razer-rust-<version>-setup.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.0"
+  #define MyAppVersion "0.4.1"
 #endif
 
 #define MyAppName "Razer-Rust"
@@ -51,6 +51,9 @@ Name: "desktopicon"; Description: "Créer un raccourci sur le Bureau"; GroupDesc
 [InstallDelete]
 ; Retire l'ancien exécutable « razer-lite.exe » d'une installation mise à jour.
 Type: files; Name: "{app}\razer-lite.exe"
+; L'installateur téléchargé par l'application (mise à jour) a rempli son rôle : une fois lancé
+; depuis %TEMP%, il n'a plus lieu d'être. On efface le dossier de téléchargement.
+Type: filesandordirs; Name: "{localappdata}\RazerRust\updates"
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -62,7 +65,10 @@ Name: "{group}\Désinstaller {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+; Installation interactive : case « Lancer Razer-Rust » cochée par défaut sur la dernière page.
 Filename: "{app}\{#MyAppExeName}"; Description: "Lancer {#MyAppName}"; Flags: nowait postinstall skipifsilent
+; Mise à jour silencieuse (lancée par l'application avec /SILENT) : on relance la nouvelle version.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\RazerRust\updates"

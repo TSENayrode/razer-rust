@@ -292,12 +292,30 @@ pub fn download(info: &ReleaseInfo) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Lance le fichier téléchargé (installateur ou nouvel exécutable).
+/// Lance l'installateur téléchargé en mode silencieux : il remplace l'ancienne version et
+/// relance Razer-Rust. `Err` si le lancement échoue ou si l'installation est refusée/annulée.
 pub fn run(path: &Path) -> Result<(), String> {
-    std::process::Command::new(path)
+    // Installation silencieuse : l'installateur remplace l'ancienne version dans son dossier
+    // (même identifiant d'application), sans assistant ni question, puis relance Razer-Rust
+    // (voir [Run] « skipifnotsilent » dans installer\razer-rust.iss). Seule la demande
+    // d'autorisation de Windows (UAC) peut s'afficher.
+    let mut child = std::process::Command::new(path)
+        .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("lancement impossible ({e})"))
+        .map_err(|e| format!("lancement impossible ({e})"))?;
+    // Si l'utilisateur refuse l'autorisation administrateur, l'installateur s'arrête presque
+    // aussitôt sans rien changer : on le détecte pour garder Razer-Rust ouvert et expliquer.
+    for _ in 0..18 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return Err("installation refusée ou annulée (autorisation administrateur nécessaire)".into());
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 /// Vérification complète : nouvelle version disponible, ou application déjà à jour.
