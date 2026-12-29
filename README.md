@@ -25,7 +25,7 @@
 
 ### Réactif logiciel (clavier)
 
-Chaque appui allume la touche pressée avec la couleur choisie ; marteler une touche fait monter la luminosité jusqu'à 100 % et diffuse un halo sur les touches voisines, puis tout s'éteint en douceur. La frappe n'est jamais bloquée ni modifiée (le clavier est simplement éclairé par l'application). Réglages : **Vitesse** (Douce → Vive) et **Halo sur les voisines** (0 → 100 %).
+Chaque appui allume la touche pressée d'une couleur vive (une teinte différente à chaque nouvel appui) ; marteler une touche fait monter la luminosité jusqu'à 100 % et diffuse un halo sur les touches voisines, puis tout s'éteint en douceur. La frappe n'est jamais bloquée ni modifiée (le clavier est simplement éclairé par l'application). Réglages : **Vitesse** (Douce → Vive) et **Halo sur les voisines** (0 → 100 %).
 
 > Snap Tap et les macros sont indiqués **« Bientôt »** dans l'application : le Huntsman Mini ne gère pas le Snap Tap dans son firmware, il faudra une émulation logicielle.
 
