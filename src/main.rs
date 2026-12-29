@@ -14,6 +14,7 @@ mod macros;
 mod profiles;
 mod razer;
 mod reactive;
+mod tray;
 mod update;
 mod worker;
 
@@ -358,6 +359,11 @@ fn app_icon() -> Option<std::sync::Arc<eframe::egui::IconData>> {
 }
 
 fn launch_gui() -> eframe::Result<()> {
+    // Instance unique : si Razer-Rust tourne déjà (fenêtre ouverte ou repliée près de
+    // l'horloge), on réveille cette instance pour qu'elle montre sa fenêtre et on s'arrête ici.
+    if !tray::claim_or_wake() {
+        return Ok(());
+    }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Razer-Rust")
         .with_inner_size([1024.0, 952.0])
@@ -374,7 +380,12 @@ fn launch_gui() -> eframe::Result<()> {
     eframe::run_native(
         "Razer-Rust",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(|cc| {
+            // Icône près de l'horloge : la croix de la fenêtre masque l'application au lieu de
+            // la quitter, et l'application continue (réactif, Snap Tap, macros).
+            tray::install(&cc.egui_ctx);
+            Ok(Box::new(app::App::new(cc)))
+        }),
     )
 }
 

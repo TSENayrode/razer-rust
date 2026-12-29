@@ -17,6 +17,8 @@
 | **Casque & micro** | Volume et sourdine des périphériques audio par défaut de Windows (voir la limite honnête plus bas) |
 | **Produits Razer détectés** | Tout autre produit Razer branché est reconnu automatiquement et listé avec un **schéma vectoriel générique** |
 | **Profils** | Enregistrement des réglages complets de chaque appareil, application en un clic, ré-application automatique du dernier profil au démarrage |
+| **Arrière-plan** | La croix de la fenêtre replie Razer-Rust près de l'horloge : réactif, Snap Tap et macros restent actifs ; clic sur l'icône pour rouvrir, clic droit pour quitter |
+| **Mises à jour** | Vérification automatique au démarrage (et à tout moment depuis la barre latérale), installation en un clic depuis l'application |
 
 ### Vos appareils en image
 
@@ -35,7 +37,7 @@ Chaque appui allume la touche pressée d'une couleur vive ; **marteler une touch
 - **Ou couleur fixe** : décochez la case puis choisissez une couleur (pastilles ou sélecteur).
 - Réglages : **Vitesse** (Douce → Vive) et **Halo sur les voisines** (0 → 100 %).
 - Les touches sont repérées par leur **code physique** (pas par la lettre imprimée) : le rendu est le même sur tous les claviers, et les lettres affichées dans le schéma sont celles de la disposition Windows de votre PC.
-- Le réactif remplace l'effet d'éclairage choisi pendant son activation et le restaure quand on le désactive. Les appuis sont lus par un crochet clavier Windows (`WH_KEYBOARD_LL`), actif uniquement pendant que Razer-Rust est ouvert.
+- Le réactif remplace l'effet d'éclairage choisi pendant son activation et le restaure quand on le désactive. Les appuis sont lus par un crochet clavier Windows (`WH_KEYBOARD_LL`), actif uniquement pendant que Razer-Rust tourne (fenêtre ouverte, ou repliée près de l'horloge après un clic sur la croix).
 
 ### Snap Tap logiciel
 
@@ -73,7 +75,14 @@ Téléchargez `razer-rust-<version>-portable.zip`, décompressez-le où vous vou
 
 ## Mise à jour depuis l'application
 
-Au démarrage, Razer-Rust interroge en arrière-plan la dernière Release publiée sur ce dépôt (sans jamais bloquer l'interface). Si une version plus récente existe, un bouton **« Mise à jour vX.Y.Z disponible · Installer maintenant »** apparaît en bas de la barre latérale : un clic télécharge l'installateur et le lance (l'installateur ferme l'application en cours, remplace l'exécutable et redémarre la nouvelle version).
+Tout se passe en bas de la barre latérale, sans quitter Razer-Rust :
+
+- Au démarrage, Razer-Rust interroge en arrière-plan la dernière Release publiée sur ce dépôt (sans jamais bloquer l'interface).
+- **À jour** : le pied de la barre affiche « À jour · vX.Y.Z » (la dernière version publiée). Le lien **« Vérifier à nouveau »** relance la vérification quand vous voulez.
+- **Mise à jour disponible** : un encart « Mise à jour vX.Y.Z disponible » avec le bouton **« Installer maintenant »** remplace l'état « À jour ».
+- **Installation** : « Installer maintenant » télécharge l'installateur (état « Téléchargement de la mise à jour… »), puis le lance. Razer-Rust se ferme alors **pour de bon** (même s'il était replié près de l'horloge) afin que l'installateur puisse remplacer l'exécutable ; l'installateur installe la nouvelle version puis **relance Razer-Rust automatiquement**.
+- **En cas de problème** (hors ligne, téléchargement interrompu…) : un message court s'affiche avec le lien **« Réessayer »**. Une vérification automatique du démarrage qui échoue reste discrète : le lien « Vérifier les mises à jour » suffit.
+- Une seule installation est mise à jour à la fois ; l'installateur précédent est supprimé du dossier de téléchargement.
 
 En ligne de commande :
 
@@ -81,6 +90,17 @@ En ligne de commande :
 razer-rust.exe --check-update            # affiche la dernière version publiée et si une mise à jour est disponible
 razer-rust.exe --check-update --download # télécharge en plus le fichier dans %LOCALAPPDATA%\RazerRust\updates
 ```
+
+## Arrière-plan et icône près de l'horloge
+
+Razer-Rust se comporte comme les applications Razer : **fermer la fenêtre ne l'arrête pas**.
+
+- **La croix de la fenêtre** replie Razer-Rust dans la **zone de notification** (l'icône Razer-Rust près de l'horloge, éventuellement derrière le chevron « Afficher les icônes cachées »). La fenêtre disparaît, mais l'application continue : le **réactif**, le **Snap Tap** et les **macros** (y compris leurs raccourcis F6–F12) restent actifs. Une bulle d'information s'affiche au premier repli pour expliquer comment rouvrir ou quitter.
+- **Rouvrir** : clic gauche (ou double-clic) sur l'icône, ou relance de `razer-rust.exe` (raccourci du menu Démarrer, du Bureau…). Une seule instance tourne à la fois : relancer l'exécutable réaffiche la fenêtre existante au premier plan, même si elle était réduite dans la barre des tâches.
+- **Quitter pour de bon** : clic droit sur l'icône → **« Quitter Razer-Rust »** (ou « Ouvrir Razer-Rust » pour revenir à la fenêtre). L'icône disparaît et l'application s'arrête réellement.
+- **Pendant un enregistrement de macro**, la croix est refusée : un message demande de cliquer sur « Arrêter » (ou « Abandonner ») d'abord, pour ne pas perdre l'enregistrement en cours.
+- **Replis de sécurité** : si l'icône n'a pas pu être créée (cas très rare), la croix ferme normalement l'application ; pendant l'arrêt de Windows, elle se ferme aussi normalement au lieu de se replier.
+- L'info-bulle de l'icône indique « Razer-Rust · cliquez pour rouvrir ».
 
 ## Commandes
 
@@ -116,7 +136,7 @@ L'icône de Razer-Rust (tuile sombre arrondie, touche en relief et éclair vert 
 node tools/make-icon.mjs   # régénère assets/icon.png (256 px) et assets/icon.ico (16 à 256 px)
 ```
 
-Elle est utilisée partout : icône de la **fenêtre** (`assets/icon.png`, via `with_icon`), icône de l'**exécutable** (incorporée à la compilation par `build.rs` : `windres` avec la toolchain GNU, `rc.exe` avec MSVC ; si l'outil manque, la compilation continue avec un avertissement et sans icône de ressource) et icône de l'**installateur** (`SetupIconFile`).
+Elle est utilisée partout : icône de la **fenêtre** (`assets/icon.png`, via `with_icon`), icône de la **zone de notification** (reprise de la ressource de l'exécutable), icône de l'**exécutable** (incorporée à la compilation par `build.rs` : `windres` avec la toolchain GNU, `rc.exe` avec MSVC ; si l'outil manque, la compilation continue avec un avertissement et sans icône de ressource) et icône de l'**installateur** (`SetupIconFile`).
 
 ## Publier une nouvelle version (GitHub Actions)
 
@@ -142,10 +162,10 @@ Le workflow peut aussi être lancé à la main (onglet Actions → Release → R
 
 ```powershell
 cargo build --release     # exécutable dans target\release\razer-rust.exe
-cargo test --release      # tests (moteur réactif, heatmap, Snap Tap, dispositions, macros, versions)
+cargo test --release      # tests (moteur réactif, heatmap, Snap Tap, dispositions, macros, versions, icône de notification)
 ```
 
-- **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, audio Core Audio, WinHTTP, crochet clavier), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,6 Mo.
+- **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, audio Core Audio, WinHTTP, crochet clavier), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,7 Mo.
 - `src/razer.rs` : protocole HID Razer (feature reports 91 octets, CRC XOR, 3 tentatives).
 - `src/devices.rs` : registre des appareils (Basilisk et Huntsman gérés en détail) et découverte automatique des autres produits Razer.
 - `src/worker.rs` : thread unique qui pilote les appareils, l'audio, le réactif, le Snap Tap, les macros et les profils ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
@@ -154,6 +174,7 @@ cargo test --release      # tests (moteur réactif, heatmap, Snap Tap, dispositi
 - `src/layout.rs` : disposition réelle du clavier Windows (langue + touches), pour afficher les bonnes lettres sur le schéma.
 - `src/app.rs` : interface egui, photos réelles, schémas vectoriels génériques, cartes de réglages, macros, casque.
 - `src/update.rs` : vérification des Releases GitHub et téléchargement (WinHTTP).
+- `src/tray.rs` : icône près de l'horloge (clic gauche = rouvrir, clic droit = Ouvrir / Quitter, bulle d'information, recréation si l'explorateur redémarre) et instance unique (relance de l'exécutable = réafficher la fenêtre).
 - `src/profiles.rs` : profils JSON dans `%APPDATA%\RazerRust\profiles`, reprise unique de l'ancien dossier.
 - `src/audio.rs`, `src/hid.rs` : audio Core Audio (volume et sourdine des périphériques par défaut), énumération HID et noms de produits.
 - `build.rs`, `tools/make-icon.mjs`, `assets/icon.png`, `assets/icon.ico` : icône (génération, incorporation dans l'exécutable, fenêtre, installateur).

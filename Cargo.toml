@@ -1,6 +1,6 @@
 [package]
 name = "razer-rust"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Razer-Rust : contrôle léger des périphériques Razer, sans Synapse"
 
@@ -10,6 +10,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = { version = "0.101.0", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Devices_HumanInterfaceDevice",
   "Win32_Security",
@@ -19,6 +20,7 @@ windows-sys = { version = "0.101.0", features = [
   "Win32_System_IO",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
 ] }

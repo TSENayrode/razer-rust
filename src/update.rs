@@ -33,18 +33,32 @@ impl ReleaseInfo {
     }
 }
 
-/// État de la vérification / du téléchargement, affiché dans la barre latérale.
+/// Résultat d'une vérification réussie.
+#[derive(Clone, Debug)]
+pub enum CheckOutcome {
+    /// Une version strictement plus récente est publiée.
+    Newer(ReleaseInfo),
+    /// L'application est à jour ; contient l'étiquette de la dernière Release (ex. « v0.4.0 »).
+    UpToDate(String),
+}
+
+/// État de la vérification / du téléchargement, affiché dans le pied de la barre latérale.
 #[derive(Clone, Debug)]
 pub enum UpdateState {
-    /// Rien à signaler (vérification en cours, hors ligne, ou déjà à jour).
+    /// Vérification automatique du démarrage échouée (hors ligne…) : rien d'alarmant, le bouton
+    /// « Vérifier les mises à jour » reste disponible.
     Idle,
+    /// Vérification en cours (au démarrage ou demandée à la main).
+    Checking,
+    /// L'application est à jour (étiquette de la dernière Release).
+    UpToDate(String),
     /// Une version plus récente est publiée.
     Available(ReleaseInfo),
     /// Le fichier est en cours de téléchargement.
     Downloading(ReleaseInfo),
-    /// Le fichier est prêt et a été lancé ; chemin conservé pour pouvoir le relancer.
+    /// Le fichier a été lancé et l'application se ferme pour laisser l'installateur la remplacer.
     Launched(PathBuf),
-    /// Échec du téléchargement (message court).
+    /// Échec de la vérification manuelle ou du téléchargement (message court).
     Failed(String),
 }
 
@@ -257,6 +271,7 @@ pub fn download(info: &ReleaseInfo) -> Result<PathBuf, String> {
         .collect();
     let dir = download_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("dossier de téléchargement inaccessible ({e})"))?;
+    let path = dir.join(&safe);
     let (status, body) = http_get(url, "application/octet-stream", 160 * 1024 * 1024)?;
     if status != 200 {
         return Err(format!("téléchargement refusé (HTTP {status})"));
@@ -264,8 +279,16 @@ pub fn download(info: &ReleaseInfo) -> Result<PathBuf, String> {
     if body.len() < 10_000 {
         return Err("fichier téléchargé incomplet".into());
     }
-    let path = dir.join(safe);
     std::fs::write(&path, &body).map_err(|e| format!("écriture impossible ({e})"))?;
+    // Ménage : les installateurs des mises à jour précédentes n'ont plus lieu d'être.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let old = e.path();
+            if old.is_file() && old != path {
+                let _ = std::fs::remove_file(&old);
+            }
+        }
+    }
     Ok(path)
 }
 
@@ -277,11 +300,13 @@ pub fn run(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("lancement impossible ({e})"))
 }
 
-/// Vérification complète : `Ok(Some(info))` si la Release publiée est plus récente que l'app.
-pub fn check() -> Result<Option<ReleaseInfo>, String> {
+/// Vérification complète : nouvelle version disponible, ou application déjà à jour.
+pub fn check() -> Result<CheckOutcome, String> {
     match latest()? {
-        Some(info) if is_newer(&info.version, CURRENT) => Ok(Some(info)),
-        _ => Ok(None),
+        Some(info) if is_newer(&info.version, CURRENT) => Ok(CheckOutcome::Newer(info)),
+        Some(info) => Ok(CheckOutcome::UpToDate(info.tag)),
+        // Dépôt sans aucune Release : rien de plus récent que l'application en cours.
+        None => Ok(CheckOutcome::UpToDate(format!("v{CURRENT}"))),
     }
 }
 

@@ -354,10 +354,17 @@ pub struct App {
     // -- Photos réelles (chargées une seule fois au démarrage) --
     tex_mouse: Option<TextureHandle>,
     tex_kb: Option<TextureHandle>,
-    // -- Mise à jour disponible (vérifiée en arrière-plan au démarrage) --
+    // -- Mise à jour : vérifiée en arrière-plan au démarrage, puis à la demande --
     update: crate::update::UpdateState,
-    update_rx: Option<Receiver<Result<Option<crate::update::ReleaseInfo>, String>>>,
+    update_rx: Option<Receiver<Result<crate::update::CheckOutcome, String>>>,
     update_dl_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    /// Vrai si la vérification en cours a été demandée à la main (sinon, échec discret).
+    update_manual: bool,
+    // -- Fenêtre masquée près de l'horloge (l'application continue : réactif, Snap Tap, macros) --
+    hidden: bool,
+    /// Vrai quand l'application doit vraiment se fermer (icône « Quitter », installation d'une
+    /// mise à jour) : la croix de la fenêtre ne la masque alors plus.
+    quit_for_real: bool,
     // -- Photos réelles activées (RAZER_LITE_SCHEMA=1 force les schémas vectoriels de secours) --
     photos: bool,
     // -- Profils JSON de l'appareil sélectionné --
@@ -404,12 +411,7 @@ impl App {
             .unwrap_or(crate::devices::BASILISK.pid);
         let profile_names = if selected == HEADSET_ID || selected == MACROS_ID { Vec::new() } else { profiles::list(selected) };
         // Vérification de mise à jour en arrière-plan : n'a jamais bloqué le démarrage.
-        let (upd_tx, upd_rx) = std::sync::mpsc::channel();
-        let upd_ctx = cc.egui_ctx.clone();
-        std::thread::spawn(move || {
-            let _ = upd_tx.send(crate::update::check());
-            upd_ctx.request_repaint();
-        });
+        let update_rx = Some(spawn_update_check(&cc.egui_ctx));
         Self {
             tx: cmd_tx,
             rx: event_rx,
@@ -428,9 +430,12 @@ impl App {
             hover_hotspot: None,
             tex_mouse: Some(cc.egui_ctx.load_texture("photo_souris", egui::ColorImage::from_rgba_unmultiplied([MOUSE_IMG_W, MOUSE_IMG_H], MOUSE_IMG_RGBA), TextureOptions::LINEAR)),
             tex_kb: Some(cc.egui_ctx.load_texture("photo_clavier", egui::ColorImage::from_rgba_unmultiplied([KB_IMG_W, KB_IMG_H], KB_IMG_RGBA), TextureOptions::LINEAR)),
-            update: crate::update::UpdateState::Idle,
-            update_rx: Some(upd_rx),
+            update: crate::update::UpdateState::Checking,
+            update_rx,
             update_dl_rx: None,
+            update_manual: false,
+            hidden: false,
+            quit_for_real: false,
             photos: std::env::var_os("RAZER_LITE_SCHEMA").is_none(),
             profile_names,
             new_profile_name: String::new(),
@@ -594,6 +599,27 @@ fn update_button(ui: &mut Ui, title: &str, action: &str) -> bool {
     );
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
+
+/// Petit lien texte pleine largeur (action secondaire : vérifier à nouveau, réessayer).
+fn link_button(ui: &mut Ui, text: &str) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let color = if resp.hovered() { ACCENT } else { Color32::from_rgb(0x9A, 0xA5, 0xB1) };
+    let p = ui.painter();
+    let text_rect = p.text(
+        rect.left_center() + Vec2::new(0.0, -0.5),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(11.5),
+        color,
+    );
+    if resp.hovered() {
+        p.hline(text_rect.x_range(), text_rect.bottom() + 1.0, Stroke::new(1.0, color));
+    }
+    resp.clicked()
+}
+
 /// Carte sombre avec bordure fine.
 fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
@@ -1456,8 +1482,36 @@ fn error_line(ui: &mut Ui, text: &str) {
 }
 
 impl eframe::App for App {
+    /// Appelé à chaque passage, fenêtre visible ou non. Fenêtre masquée, eframe ne dessine rien
+    /// et n'appelle que cette fonction : on y suit l'icône près de l'horloge et les
+    /// téléchargements pour pouvoir réafficher la fenêtre ou quitter pour de bon.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tray_events(ctx);
+        self.poll_update(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Croix de la fenêtre : on masque dans la zone de notification et l'application continue
+        // (réactif, Snap Tap et macros restent actifs). Refusé pendant un enregistrement de
+        // macro ; sans icône disponible (ou pendant l'arrêt de Windows), on ferme normalement.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_for_real {
+            if self.macro_recording {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.toast = Some(Toast {
+                    ok: false,
+                    text: "Enregistrement de macro en cours : cliquez sur « Arrêter » avant de fermer.".into(),
+                    at: Instant::now(),
+                });
+            } else if crate::tray::available() && !crate::tray::system_shutting_down() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(&ctx);
+                return;
+            }
+        }
+        if self.hidden {
+            return;
+        }
         if !self.started {
             self.started = true;
             self.send(Command::Refresh);
@@ -1518,18 +1572,72 @@ impl Drop for App {
     }
 }
 
+/// Lance la vérification de la dernière Release dans un thread (l'interface reste fluide).
+fn spawn_update_check(ctx: &egui::Context) -> Receiver<Result<crate::update::CheckOutcome, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::update::check());
+        ctx.request_repaint();
+    });
+    rx
+}
+
 impl App {
+    /// Suit les demandes venues de l'icône près de l'horloge : rouvrir la fenêtre, ou quitter.
+    fn tray_events(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+        if crate::tray::take_quit() {
+            self.quit_for_real = true;
+            crate::tray::shutdown();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if crate::tray::take_show() {
+            self.hidden = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Masque la fenêtre près de l'horloge : l'application continue en arrière-plan (réactif,
+    /// Snap Tap et macros ne sont pas interrompus) et une bulle explique comment la rouvrir.
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if self.hidden {
+            return;
+        }
+        self.hidden = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        crate::tray::notify_background();
+    }
+
     /// Suit la vérification de mise à jour (thread de fond) et le téléchargement en cours.
-    fn poll_update(&mut self, _ctx: &egui::Context) {
-        use crate::update::UpdateState;
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        use crate::update::{CheckOutcome, UpdateState};
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
-                Ok(Ok(Some(info))) => {
+                Ok(Ok(CheckOutcome::Newer(info))) => {
                     self.update_rx = None;
                     self.update = UpdateState::Available(info);
                 }
-                Ok(Ok(None)) | Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Ok(Ok(CheckOutcome::UpToDate(tag))) => {
                     self.update_rx = None;
+                    self.update = UpdateState::UpToDate(tag);
+                }
+                Ok(Err(msg)) => {
+                    self.update_rx = None;
+                    // Vérification automatique du démarrage : un échec reste discret.
+                    self.update = if self.update_manual { UpdateState::Failed(msg) } else { UpdateState::Idle };
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                    self.update = if self.update_manual {
+                        UpdateState::Failed("vérification interrompue".into())
+                    } else {
+                        UpdateState::Idle
+                    };
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -1540,12 +1648,12 @@ impl App {
                     self.update_dl_rx = None;
                     match crate::update::run(&path) {
                         Ok(()) => {
+                            // L'installateur est lancé : on ferme vraiment Razer-Rust pour qu'il
+                            // puisse remplacer l'exécutable, puis il relance la nouvelle version.
                             self.update = UpdateState::Launched(path);
-                            self.toast = Some(Toast {
-                                ok: true,
-                                text: "Mise à jour téléchargée : l'installateur va s'ouvrir.".into(),
-                                at: Instant::now(),
-                            });
+                            self.quit_for_real = true;
+                            crate::tray::shutdown();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Err(e) => self.update = UpdateState::Failed(e),
                     }
@@ -1554,10 +1662,23 @@ impl App {
                     self.update_dl_rx = None;
                     self.update = UpdateState::Failed(e);
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_dl_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_dl_rx = None;
+                    self.update = UpdateState::Failed("téléchargement interrompu".into());
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+    }
+
+    /// Relance une vérification de mise à jour (« Vérifier les mises à jour », « Réessayer »).
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() || self.update_dl_rx.is_some() {
+            return;
+        }
+        self.update = crate::update::UpdateState::Checking;
+        self.update_manual = true;
+        self.update_rx = Some(spawn_update_check(ctx));
     }
 
     /// Lance le téléchargement de la mise à jour dans un thread (l'interface reste fluide).
@@ -1575,42 +1696,62 @@ impl App {
         });
     }
 
-    /// Bloc « mise à jour » du pied de barre latérale : n'apparaît que s'il y a quelque chose à faire.
+    /// Pied de la barre latérale : état de la mise à jour et accès à la vérification.
     fn update_footer(&mut self, ui: &mut Ui) {
         use crate::update::UpdateState;
         let mut download: Option<crate::update::ReleaseInfo> = None;
-        let mut relaunch: Option<std::path::PathBuf> = None;
-        match &self.update {
-            UpdateState::Available(info) => {
-                ui.add_space(8.0);
-                if update_button(ui, &format!("Mise à jour {} disponible", info.tag), "Installer maintenant") {
-                    download = Some(info.clone());
+        let mut recheck = false;
+        ui.vertical(|ui| {
+            match &self.update {
+                UpdateState::Available(info) => {
+                    if update_button(ui, &format!("Mise à jour {} disponible", info.tag), "Installer maintenant") {
+                        download = Some(info.clone());
+                    }
+                    ui.add_space(4.0);
+                    recheck = link_button(ui, "Vérifier à nouveau");
+                }
+                UpdateState::Checking => {
+                    ui.label(RichText::new("Recherche de mise à jour…").size(11.5).color(ACCENT));
+                }
+                UpdateState::UpToDate(tag) => {
+                    ui.label(RichText::new(format!("À jour · {tag}")).size(11.5).color(MUTED));
+                    ui.add_space(2.0);
+                    recheck = link_button(ui, "Vérifier à nouveau");
+                }
+                UpdateState::Downloading(_) => {
+                    ui.label(RichText::new("Téléchargement de la mise à jour…").size(11.5).color(ACCENT));
+                }
+                UpdateState::Launched(_) => {
+                    ui.label(RichText::new("Installation en cours…").size(11.5).color(ACCENT));
+                }
+                UpdateState::Failed(msg) => {
+                    ui.add(
+                        egui::Label::new(RichText::new(format!("Mise à jour impossible : {msg}")).size(11.0).color(WARN)).wrap(),
+                    );
+                    ui.add_space(2.0);
+                    recheck = link_button(ui, "Réessayer");
+                }
+                UpdateState::Idle => {
+                    recheck = link_button(ui, "Vérifier les mises à jour");
                 }
             }
-            UpdateState::Downloading(_) => {
-                ui.add_space(8.0);
-                ui.label(RichText::new("Téléchargement de la mise à jour…").size(11.5).color(ACCENT));
+            if crate::tray::available() {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Fermer la fenêtre laisse l'app active près de l'horloge.").size(10.5).color(MUTED),
+                    )
+                    .wrap(),
+                );
             }
-            UpdateState::Launched(path) => {
-                ui.add_space(8.0);
-                if update_button(ui, "Mise à jour téléchargée", "Relancer l'installateur") {
-                    relaunch = Some(path.clone());
-                }
-            }
-            UpdateState::Failed(msg) => {
-                ui.add_space(8.0);
-                ui.label(RichText::new(format!("Mise à jour impossible : {msg}")).size(11.0).color(WARN));
-            }
-            UpdateState::Idle => {}
-        }
+        });
         if let Some(info) = download {
             let ctx = ui.ctx().clone();
             self.start_update_download(&ctx, info);
         }
-        if let Some(path) = relaunch {
-            if let Err(e) = crate::update::run(&path) {
-                self.update = UpdateState::Failed(e);
-            }
+        if recheck {
+            let ctx = ui.ctx().clone();
+            self.start_update_check(&ctx);
         }
     }
 }
