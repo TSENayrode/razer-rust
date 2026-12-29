@@ -86,7 +86,8 @@ pub enum Command {
     MacroSetHotkey { name: String, hotkey: u16 },
     /// Applique un profil enregistré à un appareil.
     ApplyProfile { pid: u16, profile: Profile },
-    /// Demande l'état gardé par le worker (réactif, Snap Tap) : renvoyé par `Event::UiSync`.
+    /// Demande l'état gardé par le worker (réactif, Snap Tap), la liste des macros, la présence et
+    /// l'état connu des appareils : renvoyé par `Event::UiSync`, `Macros`, `Presence` et `Snapshot`.
     SyncUi,
 }
 
@@ -914,6 +915,16 @@ impl Worker {
                 // La liste des macros et l'enregistrement en cours ne dépendent pas non plus d'un appareil.
                 self.emit(Event::Macros(self.macros.clone()));
                 self.emit(Event::MacroRecording(self.recording.is_some()));
+                // Fenêtre rouverte après un passage près de l'horloge : une toute nouvelle interface
+                // démarre sans appareil. Comme la présence et les états n'ont pas changé pendant
+                // l'absence de fenêtre, `refresh` ne les a pas réémis : on les renvoie ici, sinon la
+                // fenêtre resterait bloquée sur « Recherche de connexion ».
+                if let Some(present) = &self.shown_present {
+                    self.emit(Event::Presence(present.clone()));
+                }
+                for state in self.states.values() {
+                    self.emit(Event::Snapshot(state.clone()));
+                }
             }
         }
     }

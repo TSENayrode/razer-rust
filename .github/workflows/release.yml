@@ -13,7 +13,7 @@ on:
       version:
         description: "Version à publier (ex. 0.5.1)"
         required: true
-        default: "0.7.1"
+        default: "0.7.2"
 
 permissions:
   contents: write
@@ -107,6 +107,9 @@ jobs:
             ## Razer-Rust v${{ steps.ver.outputs.version }}
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
+
+            ### Nouveautés de la v0.7.2
+            - **Correctif — appareils introuvables après un passage près de l'horloge** : quand Razer-Rust était réduit à l'icône puis rouvert, la fenêtre recréée restait bloquée sur « Recherche de connexion » (ou sur des appareils « Non détecté ») alors que la souris et le clavier étaient bien branchés. Ils réapparaissent maintenant tout de suite à la réouverture, avec leurs réglages (batterie, DPI, éclairage…).
 
             ### Nouveautés de la v0.7.1
             - **Retrait de « Casque & micro »** : l'entrée de la barre latérale et sa page (choix de la sortie audio, volume, sourdine, balance, vumètre du micro) sont supprimées, avec tout le code audio Windows associé. La colonne de gauche ne garde que les appareils Razer détectés et l'outil « Macros », qui fonctionne toujours sur n'importe quel PC.

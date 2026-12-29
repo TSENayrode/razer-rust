@@ -1795,10 +1795,11 @@ impl eframe::App for App {
         }
         if !self.started {
             self.started = true;
-            self.send(Command::Refresh);
-            // Réglages gardés par le worker (réactif, Snap Tap, macros) : une fenêtre rouverte
-            // après un passage près de l'horloge les retrouve tels quels.
+            // Réglages gardés par le worker (réactif, Snap Tap, macros), présence et état connu des
+            // appareils : une fenêtre rouverte après un passage près de l'horloge les retrouve tout
+            // de suite, sans attendre une relecture HID. `Refresh` relit ensuite chaque appareil.
             self.send(Command::SyncUi);
+            self.send(Command::Refresh);
         }
         self.drain_events();
         self.poll_update(&ctx);
