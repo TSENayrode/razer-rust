@@ -668,7 +668,9 @@ mod tests {
         let t0 = Instant::now();
         let press = key(0x1E, false, true);
         let release = key(0x1E, false, false);
-        let tune = ReactiveTune { speed: 2, bloom: 80, random: true, rgb: (0x44, 0xD6, 0x2C) };
+        // Couleur fixe blanche : la mesure de luminosité (somme R+G+B) ne dépend pas du tirage
+        // aléatoire de la teinte (les couleurs aléatoires sont vérifiées par le test suivant).
+        let tune = ReactiveTune { speed: 2, bloom: 80, random: false, rgb: (255, 255, 255) };
         let mut frame = [[(0, 0, 0); COLS]; ROWS];
         let mut neighbour_after_1 = 0;
         for i in 0..3 {
