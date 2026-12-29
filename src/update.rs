@@ -298,4 +298,20 @@ mod tests {
         assert!(!is_newer("v0.1.9", "0.2.0"));
         assert_eq!(parse_version("v0.2.10"), (0, 2, 10));
     }
+
+    /// Test réseau, ignoré par défaut : interroge la vraie Release du dépôt et télécharge
+    /// l'installateur (puis l'efface). À lancer avec : `cargo test --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "accès réseau vers GitHub"]
+    fn release_reelle_et_telechargement() {
+        let info = latest().expect("Release introuvable").expect("aucune Release publiée");
+        assert!(!info.version.is_empty());
+        assert!(info.installer.is_some(), "installateur absent de la Release");
+        assert!(info.portable.is_some(), "archive portable absente de la Release");
+        let path = download(&info).expect("téléchargement de l'installateur");
+        let len = std::fs::metadata(&path).expect("fichier téléchargé").len();
+        assert!(len > 1_000_000, "installateur trop petit ({len} octets)");
+        eprintln!("installateur téléchargé : {} ({len} octets)", path.display());
+        let _ = std::fs::remove_file(&path);
+    }
 }
