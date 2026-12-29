@@ -6,14 +6,14 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-
 use crate::audio::{self, AudioState};
 use crate::devices::{self, by_pid, DeviceDef, DeviceKind};
 use crate::hid::enumerate_hid;
 use crate::macros::{self, Macro, MacroEvent};
+use crate::piles::{self, PileBook, PileCfg};
 use crate::profiles::{self, Profile};
 use crate::razer::{ButtonMap, DpiStage, Effect, RazerDevice};
+use crate::rgbprofiles::{self, RgbFile, RgbProfile};
 use crate::reactive::{self, Frame, KeyEvent, Reactive, ReactiveTune, FRAME_INTERVAL};
 use crate::tray;
 
@@ -37,6 +37,13 @@ const DEFAULT_EFFECT: (Effect, (u8, u8, u8), u8) = (Effect::Static, (0x44, 0xD6,
 const HOOK_POLL: Duration = Duration::from_millis(40);
 /// Réveil pendant un enregistrement de macro : plus court pour noter les délais avec précision.
 const RECORD_POLL: Duration = Duration::from_millis(15);
+/// Consultation du jeu au premier plan (profils RGB par jeu) : environ deux fois par seconde.
+const GAME_POLL: Duration = Duration::from_millis(700);
+/// Période d'écriture du compteur d'utilisation des piles sur le disque.
+const PILES_SAVE_EVERY: Duration = Duration::from_secs(30);
+/// Écart maximal compté entre deux tours de boucle pour le compteur des piles (au-delà : machine
+/// en veille ou thread bloqué, ce temps n'est pas compté comme utilisation).
+const PILES_TICK_MAX: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -53,12 +60,21 @@ pub enum Command {
     SetReactive { pid: u16, on: bool, restore: Effect, rgb: (u8, u8, u8), speed: u8, tune: ReactiveTune },
     /// Réglages du réactif (vitesse, halo, couleurs aléatoires ou fixes), appliqués tout de suite.
     SetReactiveTune { tune: ReactiveTune },
-    /// Active ou coupe le Snap Tap logiciel sur la paire de touches choisie (codes scan) : entre
-    /// ces deux touches, la dernière enfoncée est toujours prioritaire.
-    SetSnapTap { on: bool, scans: [u16; 2] },
-    /// Choix d'une des deux touches du Snap Tap : Some(i) attend la prochaine touche physique
-    /// pour le côté i (0 ou 1) et la renvoie par l'événement SnapKey ; None annule l'attente.
+    /// Active ou coupe le Snap Tap logiciel sur les touches choisies (codes scan, deux au minimum,
+    /// jusqu'à SNAP_MAX) : entre ces touches, la dernière enfoncée est toujours prioritaire.
+    SetSnapTap { on: bool, scans: Vec<u16> },
+    /// Choix d'une touche du Snap Tap : Some(i) attend la prochaine touche physique pour remplacer
+    /// la touche de position i (i = nombre de touches actuelles : en ajouter une nouvelle) et la
+    /// renvoie par l'événement SnapKey ; None annule l'attente.
     SnapTapCapture { index: Option<usize> },
+    /// Calculateur de piles : capacité (mAh) et autonomie d'une charge complète (heures).
+    PileConfig { pid: u16, capacity_mah: u32, autonomy_h: f32 },
+    /// « J'ai changé les piles » : remet le compteur d'utilisation à zéro.
+    PileChanged { pid: u16 },
+    /// Enregistre les profils RGB par jeu et le réglage du changement automatique.
+    SaveRgbProfiles { auto: bool, profiles: Vec<RgbProfile> },
+    /// Applique tout de suite un profil RGB par jeu sur le clavier (même sans jeu au premier plan).
+    ApplyRgbProfile { name: String },
     /// Commence l'enregistrement d'une macro (nom, raccourci de lecture 0 ou F6–F12).
     MacroRecordStart { name: String, hotkey: u16 },
     /// Arrête l'enregistrement de macro ; save = vrai pour l'enregistrer, faux pour l'abandonner.
@@ -80,6 +96,8 @@ pub enum Command {
     WatchMic { on: bool },
     /// Applique un profil enregistré à un appareil.
     ApplyProfile { pid: u16, profile: Profile },
+    /// Demande l'état gardé par le worker (réactif, Snap Tap) : renvoyé par `Event::UiSync`.
+    SyncUi,
 }
 
 #[derive(Debug, Clone)]
@@ -97,9 +115,26 @@ pub enum Event {
     Macros(Vec<Macro>),
     /// Vrai quand un enregistrement de macro est en cours.
     MacroRecording(bool),
-    /// Touche choisie pour le Snap Tap : côté `index` (0 ou 1) et code scan retenu
-    /// (`None` = choix annulé avec Échap).
+    /// Touche choisie pour le Snap Tap : position `index` (égale au nombre de touches avant
+    /// l'ajout) et code scan retenu (`None` = choix annulé avec Échap).
     SnapKey { index: usize, scan: Option<u16> },
+    /// Réglages gardés par le worker qui ne dépendent d'aucun appareil (réactif, Snap Tap).
+    /// Envoyé en réponse à `Command::SyncUi` : une fenêtre rouverte après un passage près de
+    /// l'horloge retrouve ainsi exactement l'état de ce qui tourne en arrière-plan.
+    UiSync(UiSync),
+}
+
+/// Ce que l'interface doit connaître de l'état gardé par le worker (voir `Event::UiSync`).
+#[derive(Debug, Clone)]
+pub struct UiSync {
+    /// Clavier en mode réactif logiciel : (pid, effet à restaurer, couleur, vitesse de l'effet).
+    pub reactive: Option<(u16, Effect, (u8, u8, u8), u8)>,
+    /// Réglages du réactif (vitesse, halo, aléatoire ou couleur fixe).
+    pub tune: ReactiveTune,
+    /// Snap Tap : actif ou non, touches surveillées, position en attente de choix d'une touche.
+    pub snap_on: bool,
+    pub snap_scans: Vec<u16>,
+    pub snap_capture: Option<usize>,
 }
 
 /// Bouton de souris : son action sur la couche normale et sur la couche HyperShift.
@@ -126,6 +161,8 @@ pub struct DeviceState {
     pub buttons: Option<Result<Vec<ButtonSlot>, String>>,
     /// Clavier : vrai quand l'effet réactif logiciel est en cours.
     pub reactive: bool,
+    /// Souris : réglages et compteur du calculateur de piles rechargeables.
+    pub piles: Option<PileCfg>,
 }
 
 impl DeviceState {
@@ -147,6 +184,7 @@ impl DeviceState {
             brightness: None,
             buttons: None,
             reactive: false,
+            piles: None,
         }
     }
 }
@@ -254,14 +292,14 @@ struct BattAlert {
 
 struct Worker {
     tx: Sender<Event>,
-    ctx: egui::Context,
     handles: HashMap<u16, RazerDevice>,
     states: HashMap<u16, DeviceState>,
     reactive: Option<ActiveReactive>,
     tune: ReactiveTune,
-    /// Snap Tap : état demandé, paire de touches (codes scan) et côté en attente de capture.
+    /// Snap Tap : état demandé, touches surveillées (codes scan, Vec pour pouvoir en ajouter) et
+    /// position en attente de capture (égale au nombre de touches = ajout d'une nouvelle touche).
     snap_on: bool,
-    snap_scans: [u16; 2],
+    snap_scans: Vec<u16>,
     snap_capture: Option<usize>,
     hook_rx: Option<Receiver<KeyEvent>>,
     macros: Vec<Macro>,
@@ -285,12 +323,32 @@ struct Worker {
     /// Dernier effet d'éclairage choisi par l'utilisateur, par appareil : remis à la fin d'une
     /// alerte batterie faible.
     last_effect: HashMap<u16, (Effect, (u8, u8, u8), u8)>,
+    /// Calculateur de piles : réglages et temps d'utilisation cumulé, par souris.
+    piles: PileBook,
+    /// Vrai quand le compteur des piles a changé depuis la dernière écriture sur le disque.
+    piles_dirty: bool,
+    last_piles_tick: Instant,
+    last_piles_save: Instant,
+    /// Profils RGB par jeu (clavier) : liste enregistrée et réglage du changement automatique.
+    rgb: RgbFile,
+    /// Nom du profil RGB actuellement affiché sur le clavier (notre image personnalisée).
+    rgb_shown: Option<String>,
+    /// Profil affiché volontairement à la main : on le garde même sans jeu au premier plan.
+    rgb_manual: bool,
+    /// L'utilisateur vient de choisir un effet à la main pendant qu'un profil de jeu s'appliquait :
+    /// on respecte son choix jusqu'à ce que le jeu au premier plan change.
+    rgb_muted: bool,
+    /// Dernier profil de jeu correspondant au premier plan (pour détecter un changement de jeu).
+    rgb_target: Option<String>,
+    last_game: Instant,
 }
 
 impl Worker {
     fn emit(&self, event: Event) {
         let _ = self.tx.send(event);
-        self.ctx.request_repaint();
+        // Réveille la fenêtre si elle est ouverte ; sans fenêtre (application réduite à l'icône
+        // près de l'horloge), l'événement attend sagement dans la file.
+        crate::tray::wake();
     }
 
     fn toast(&self, ok: bool, text: impl Into<String>) {
@@ -336,6 +394,9 @@ impl Worker {
             return DeviceState::empty(fallback, false);
         };
         let mut state = DeviceState::empty(def, connected);
+        if def.battery {
+            state.piles = Some(self.piles.get(pid));
+        }
         if !connected {
             self.drop_handle(pid);
             // Clavier débranché : la session réactive n'a plus de raison d'être.
@@ -470,6 +531,102 @@ impl Worker {
         }
     }
 
+    /// Prévient l'interface que les réglages ou le compteur des piles d'une souris ont changé.
+    fn push_piles(&mut self, pid: u16) {
+        let cfg = self.piles.get(pid);
+        if let Some(state) = self.states.get_mut(&pid) {
+            state.piles = Some(cfg);
+            let snapshot = state.clone();
+            self.emit(Event::Snapshot(snapshot));
+        }
+    }
+
+    /// Affiche un profil RGB de jeu sur le clavier (image personnalisée : une couleur par touche).
+    /// Renvoie vrai si le clavier a accepté l'image.
+    fn apply_rgb_frame(&mut self, p: &RgbProfile) -> bool {
+        let pid = devices::HUNTSMAN.pid;
+        let frame = reactive::frame_from_keys(&p.as_pairs());
+        let ok = match self.device(pid) {
+            Ok(dev) => dev.arm_custom_frame().is_ok() && dev.set_custom_frame(&frame).is_ok(),
+            Err(_) => false,
+        };
+        if !ok {
+            // Poignée peut-être morte (clavier débranché, veille) : elle sera rouverte au prochain essai.
+            self.handles.remove(&pid);
+        }
+        ok
+    }
+
+    /// Profils RGB par jeu : regarde quel programme est au premier plan et affiche le profil
+    /// associé sur le clavier, ou remet l'effet choisi quand on quitte le jeu.
+    fn check_game_profile(&mut self) {
+        let exe = rgbprofiles::foreground_exe();
+        let target = if self.rgb.auto {
+            self.rgb.profiles.iter().find(|p| p.matches_exe(&exe)).cloned()
+        } else {
+            None
+        };
+        let target_name = target.as_ref().map(|p| p.name.clone());
+        if target_name != self.rgb_target {
+            // Changement de jeu (ou plus aucun jeu associé) : un choix manuel redevient possible.
+            self.rgb_target = target_name;
+            self.rgb_muted = false;
+        }
+        // Pendant le mode réactif, c'est lui qui éclaire le clavier : le profil attendra la fin.
+        if self.reactive.is_some() {
+            return;
+        }
+        let pid = devices::HUNTSMAN.pid;
+        if let Some(p) = target {
+            if self.rgb_muted {
+                return;
+            }
+            let already = self.rgb_shown.as_deref() == Some(p.name.as_str());
+            if !already && self.apply_rgb_frame(&p) {
+                self.rgb_shown = Some(p.name.clone());
+            }
+            if self.rgb_shown.as_deref() == Some(p.name.as_str()) {
+                self.rgb_manual = false;
+            }
+            return;
+        }
+        // Aucun jeu associé au premier plan.
+        if self.rgb_manual {
+            return; // profil appliqué volontairement à la main : on le laisse affiché
+        }
+        if self.rgb_shown.take().is_some() {
+            // On quitte le jeu : l'effet d'éclairage choisi revient sur le clavier.
+            self.restore_effect(pid);
+        }
+    }
+
+    /// Compteur des piles : ajoute le temps écoulé depuis le tour précédent pour chaque souris
+    /// connectée, et écrit le fichier de temps en temps.
+    fn tick_piles(&mut self, now: Instant) {
+        let dt = now.duration_since(self.last_piles_tick);
+        self.last_piles_tick = now;
+        if dt.is_zero() || dt > PILES_TICK_MAX {
+            return;
+        }
+        let pids: Vec<u16> = self.states.values().filter(|s| s.connected && s.def.battery).map(|s| s.pid).collect();
+        let mut changed = false;
+        for &pid in &pids {
+            changed |= piles::add_use(&mut self.piles, pid, dt.as_secs_f64());
+        }
+        if changed {
+            self.piles_dirty = true;
+        }
+        if self.piles_dirty && now.duration_since(self.last_piles_save) >= PILES_SAVE_EVERY {
+            let _ = self.piles.save();
+            self.piles_dirty = false;
+            self.last_piles_save = now;
+            // L'interface voit le compteur avancer (une fois toutes les 30 secondes environ).
+            for pid in pids {
+                self.push_piles(pid);
+            }
+        }
+    }
+
     /// Vérifie la présence (énumération HID, avec découverte des nouveaux produits Razer) puis
     /// relit chaque appareil présent.
     fn refresh(&mut self) {
@@ -541,6 +698,13 @@ impl Worker {
                 if result.is_ok() {
                     // Effet retenu : c'est lui qui sera remis après une alerte de batterie faible.
                     self.last_effect.insert(pid, (effect, rgb, speed));
+                    // Clavier : un choix manuel remplace un éventuel profil RGB de jeu ; on respecte
+                    // ce choix tant que le jeu au premier plan ne change pas.
+                    if pid == devices::HUNTSMAN.pid {
+                        self.rgb_shown = None;
+                        self.rgb_manual = false;
+                        self.rgb_muted = true;
+                    }
                     // Choix fait pendant une alerte : on laisse le choix de l'utilisateur et on ne
                     // réaffiche plus le rouge avant que la batterie ne soit remontée au-dessus du seuil.
                     if let Some(alert) = self.batt_alert.get_mut(&pid) {
@@ -600,6 +764,10 @@ impl Worker {
                 }
                 // Les appuis qui précèdent l'activation ne comptent pas.
                 self.flush_hook();
+                // Le mode réactif remplace l'éclairage du clavier (et donc un éventuel profil RGB de
+                // jeu) ; le profil sera remis automatiquement à la fin du mode réactif.
+                self.rgb_shown = None;
+                self.rgb_manual = false;
                 match self.device(pid) {
                     Ok(_) => {
                         self.reactive = Some(ActiveReactive {
@@ -621,8 +789,8 @@ impl Worker {
                 // Un choix de touche en cours est abandonné : l'état demandé le remplace.
                 self.snap_capture = None;
                 self.snap_on = on;
-                self.snap_scans = scans;
-                reactive::set_snap_tap(on, scans);
+                self.snap_scans = norm_snap_scans(&scans);
+                reactive::set_snap_tap(on, &self.snap_scans);
                 let ok = !on || self.wait_hook();
                 if ok {
                     self.toast(
@@ -635,16 +803,17 @@ impl Worker {
                     );
                 } else {
                     self.snap_on = false;
-                    reactive::set_snap_tap(false, scans);
+                    reactive::set_snap_tap(false, &self.snap_scans);
                     self.toast(false, "Le crochet clavier n'a pas pu être installé : Snap Tap indisponible".to_string());
                 }
             }
             Command::SnapTapCapture { index } => match index {
-                Some(i) if i < 2 => {
+                // Choix possible pour une touche existante, ou pour en ajouter une (index = nombre actuel).
+                Some(i) if i <= self.snap_scans.len() && i < reactive::SNAP_MAX => {
                     if self.wait_hook() {
                         // Pendant le choix, le crochet laisse passer les touches sans les intercepter.
                         self.snap_capture = Some(i);
-                        reactive::set_snap_tap(false, self.snap_scans);
+                        reactive::set_snap_tap(false, &self.snap_scans);
                     } else {
                         self.snap_capture = None;
                         self.toast(false, "Le crochet clavier n'a pas pu être installé : choix de touche impossible".to_string());
@@ -652,8 +821,53 @@ impl Worker {
                 }
                 _ => {
                     self.snap_capture = None;
-                    reactive::set_snap_tap(self.snap_on, self.snap_scans);
+                    reactive::set_snap_tap(self.snap_on, &self.snap_scans);
                 }
+            },
+            Command::PileConfig { pid, capacity_mah, autonomy_h } => {
+                let entry = self.piles.get_mut(pid);
+                entry.capacity_mah = capacity_mah.clamp(piles::MIN_CAPACITY_MAH, piles::MAX_CAPACITY_MAH);
+                entry.autonomy_h = if autonomy_h.is_finite() {
+                    autonomy_h.clamp(piles::MIN_AUTONOMY_H, piles::MAX_AUTONOMY_H)
+                } else {
+                    piles::DEFAULT_AUTONOMY_H
+                };
+                let _ = self.piles.save();
+                self.push_piles(pid);
+            }
+            Command::PileChanged { pid } => {
+                let entry = self.piles.get_mut(pid);
+                entry.used_secs = 0.0;
+                entry.changed_at = piles::now_secs();
+                let _ = self.piles.save();
+                self.piles_dirty = false;
+                self.push_piles(pid);
+                self.toast(true, "Piles changées : le compteur d'utilisation repart de zéro".to_string());
+            }
+            Command::SaveRgbProfiles { auto, profiles } => {
+                let profiles: Vec<RgbProfile> = profiles.into_iter().take(rgbprofiles::MAX_PROFILES).collect();
+                self.rgb = RgbFile { auto, profiles };
+                match rgbprofiles::save(&self.rgb) {
+                    Ok(()) => self.toast(true, "Profils RGB enregistrés".to_string()),
+                    Err(e) => self.toast(false, format!("Profils RGB non enregistrés : {e}")),
+                }
+                // Le jeu au premier plan est recontrôlé tout de suite.
+                self.rgb_muted = false;
+                self.last_game = Instant::now();
+                self.check_game_profile();
+            }
+            Command::ApplyRgbProfile { name } => match self.rgb.profiles.iter().find(|p| p.name == name).cloned() {
+                Some(p) => {
+                    if self.apply_rgb_frame(&p) {
+                        self.rgb_shown = Some(p.name.clone());
+                        self.rgb_manual = true;
+                        self.rgb_muted = false;
+                        self.toast(true, format!("Profil RGB « {} » affiché sur le clavier", p.name));
+                    } else {
+                        self.toast(false, format!("Profil RGB « {} » : le clavier n'a pas répondu", p.name));
+                    }
+                }
+                None => self.toast(false, format!("Profil RGB « {name} » introuvable")),
             },
             Command::MacroRecordStart { name, hotkey } => self.start_recording(name, hotkey),
             Command::MacroRecordStop { save } => self.finish_recording(save, false),
@@ -726,6 +940,19 @@ impl Worker {
                 }
             }
             Command::ApplyProfile { pid, profile } => self.apply_profile(pid, profile),
+            Command::SyncUi => {
+                let sync = UiSync {
+                    reactive: self.reactive.as_ref().map(|a| (a.pid, a.restore.0, a.restore.1, a.restore.2)),
+                    tune: self.tune,
+                    snap_on: self.snap_on,
+                    snap_scans: self.snap_scans.clone(),
+                    snap_capture: self.snap_capture,
+                };
+                self.emit(Event::UiSync(sync));
+                // La liste des macros et l'enregistrement en cours ne dépendent pas non plus d'un appareil.
+                self.emit(Event::Macros(self.macros.clone()));
+                self.emit(Event::MacroRecording(self.recording.is_some()));
+            }
         }
     }
 
@@ -1022,12 +1249,20 @@ impl Worker {
         //    L'application applique ensuite le choix par SetSnapTap, ce qui réarme le Snap Tap.
         if let Some(index) = self.snap_capture {
             if ev.down && !ev.extended && ev.scan != 0 {
-                if ev.scan == 0x01 {
+                let scan = ev.scan as u16;
+                if scan == 0x01 {
+                    // Échap : choix annulé.
                     self.snap_capture = None;
                     self.emit(Event::SnapKey { index, scan: None });
-                } else if ev.scan as u16 != self.snap_scans[1 - index] {
-                    self.snap_capture = None;
-                    self.emit(Event::SnapKey { index, scan: Some(ev.scan as u16) });
+                } else {
+                    // Même touche que celle déjà à cette position : rien à changer (choix réarmé).
+                    let same = index < self.snap_scans.len() && self.snap_scans[index] == scan;
+                    // Touche déjà utilisée par une autre position : ignorée, on reste en attente.
+                    let used = self.snap_scans.iter().enumerate().any(|(j, &s)| s == scan && j != index);
+                    if !used {
+                        self.snap_capture = None;
+                        self.emit(Event::SnapKey { index, scan: if same { None } else { Some(scan) } });
+                    }
                 }
             }
             return;
@@ -1182,13 +1417,25 @@ impl Worker {
     }
 }
 
+/// Nettoie la liste des touches du Snap Tap : ni doublon, ni code nul, au plus SNAP_MAX.
+fn norm_snap_scans(scans: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for &s in scans {
+        if s != 0 && !out.contains(&s) && out.len() < reactive::SNAP_MAX {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Borne les réglages du réactif à des valeurs valides.
 fn norm_tune(t: ReactiveTune) -> ReactiveTune {
     ReactiveTune { speed: t.speed.clamp(1, 4), bloom: t.bloom.min(100), random: t.random, rgb: t.rgb }
 }
 
-/// Lance le thread de fond ; le contexte egui sert à réveiller l'interface.
-pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Context) {
+/// Lance le thread de fond. Il vit tant que le canal des commandes est ouvert : la fenêtre peut
+/// être détruite et recréée (passage près de l'horloge) sans l'interrompre.
+pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
     thread::Builder::new()
         .name("razer-worker".into())
         .spawn(move || {
@@ -1201,13 +1448,12 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
             reactive::set_macro_hotkeys(macros::hotkey_mask(loaded.iter()));
             let mut worker = Worker {
                 tx: event_tx,
-                ctx,
                 handles: HashMap::new(),
                 states: HashMap::new(),
                 reactive: None,
                 tune: ReactiveTune::default(),
                 snap_on: false,
-                snap_scans: reactive::SNAP_SCANS_DEFAULT,
+                snap_scans: reactive::SNAP_SCANS_DEFAULT.to_vec(),
                 snap_capture: None,
                 hook_rx: reactive::take_receiver(),
                 macros: loaded,
@@ -1223,15 +1469,32 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                 batt_smooth: HashMap::new(),
                 batt_alert: HashMap::new(),
                 last_effect: HashMap::new(),
+                piles: PileBook::load(),
+                piles_dirty: false,
+                last_piles_tick: Instant::now(),
+                last_piles_save: Instant::now(),
+                rgb: rgbprofiles::load(),
+                rgb_shown: None,
+                rgb_manual: false,
+                rgb_muted: false,
+                rgb_target: None,
+                last_game: Instant::now(),
             };
             worker.emit(Event::Macros(worker.macros.clone()));
             worker.poll_audio();
             worker.refresh();
             let mut last_refresh = Instant::now();
             loop {
-                let mut timeout = AUTO_REFRESH.saturating_sub(last_refresh.elapsed());
+                let reactive_on = worker.reactive.is_some();
+                // En mode réactif, on se réveille à la cadence des images (~25 par seconde) et on
+                // ne touche PAS à la souris : ses lectures HID sont lentes quand elle dort, c'était
+                // la cause des retards entre un appui et son affichage sur le clavier.
+                let mut timeout = if reactive_on {
+                    FRAME_INTERVAL
+                } else {
+                    AUTO_REFRESH.saturating_sub(last_refresh.elapsed())
+                };
                 if let Some(active) = &worker.reactive {
-                    // En mode réactif, on se réveille à la cadence des images (~25 par seconde).
                     timeout = timeout.min(FRAME_INTERVAL.saturating_sub(active.last_tick.elapsed()));
                 }
                 if worker.recording.is_some() {
@@ -1241,7 +1504,9 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                     // Le crochet est permanent : on vide sa file régulièrement, même sans réactif ni macro.
                     timeout = timeout.min(HOOK_POLL);
                 }
-                timeout = timeout.min(worker.watch_interval.saturating_sub(worker.last_watch.elapsed()));
+                if !reactive_on {
+                    timeout = timeout.min(worker.watch_interval.saturating_sub(worker.last_watch.elapsed()));
+                }
                 if worker.audio_ready {
                     timeout = timeout.min(AUDIO_POLL.saturating_sub(worker.last_audio.elapsed()));
                 }
@@ -1249,6 +1514,8 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                     // Vumètre affiché : le niveau du micro est relu souvent, sinon on ne se réveille pas pour lui.
                     timeout = timeout.min(MIC_POLL.saturating_sub(worker.last_mic.elapsed()));
                 }
+                timeout = timeout.min(GAME_POLL.saturating_sub(worker.last_game.elapsed()));
+                let mut quit = false;
                 match cmd_rx.recv_timeout(timeout.max(Duration::from_millis(5))) {
                     Ok(cmd) => worker.handle(cmd),
                     Err(RecvTimeoutError::Timeout) => {}
@@ -1256,8 +1523,11 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                         // L'interface se ferme : on arrête l'enregistrement et on remet l'effet firmware du clavier.
                         reactive::set_recording(false);
                         worker.stop_reactive(true);
-                        break;
+                        quit = true;
                     }
+                }
+                if quit {
+                    break;
                 }
                 // Les appuis arrivés pendant le traitement d'une commande sont traités tout de suite.
                 worker.drain_hook();
@@ -1269,9 +1539,16 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                         }
                     }
                 }
-                if worker.last_watch.elapsed() >= worker.watch_interval {
+                // Sondage de l'étage DPI différé pendant le mode réactif (il interroge la souris).
+                if worker.reactive.is_none() && worker.last_watch.elapsed() >= worker.watch_interval {
                     worker.last_watch = Instant::now();
                     worker.watch_stages();
+                }
+                let now = Instant::now();
+                worker.tick_piles(now);
+                if worker.last_game.elapsed() >= GAME_POLL {
+                    worker.last_game = now;
+                    worker.check_game_profile();
                 }
                 if worker.audio_ready && worker.last_audio.elapsed() >= AUDIO_POLL {
                     worker.last_audio = Instant::now();
@@ -1283,10 +1560,15 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>, ctx: egui::Cont
                         worker.emit(Event::MicLevel(peak));
                     }
                 }
-                if last_refresh.elapsed() >= AUTO_REFRESH {
+                // Relecture complète (batterie, présence…) différée pendant le mode réactif.
+                if worker.reactive.is_none() && last_refresh.elapsed() >= AUTO_REFRESH {
                     worker.refresh();
                     last_refresh = Instant::now();
                 }
+            }
+            // Dernière écriture du compteur des piles avant de quitter.
+            if worker.piles_dirty {
+                let _ = worker.piles.save();
             }
             if audio_ready {
                 audio::uninit();

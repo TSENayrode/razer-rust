@@ -11,14 +11,20 @@ mod devices;
 mod hid;
 mod layout;
 mod macros;
+mod piles;
 mod profiles;
 mod razer;
 mod reactive;
+mod rgbprofiles;
 mod tray;
 mod update;
 mod worker;
 
 use std::env;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hid::{enumerate_hid, RAZER_VID};
 use razer::RazerDevice;
@@ -188,10 +194,9 @@ fn selftest() {
         }
     }
 
-    let ctx = eframe::egui::Context::default();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
-    worker::spawn(cmd_rx, ev_tx, ctx);
+    worker::spawn(cmd_rx, ev_tx);
 
     #[allow(clippy::too_many_arguments)]
     fn collect(
@@ -239,7 +244,7 @@ fn selftest() {
                     last_event = Instant::now();
                     println!("  enregistrement de macro : {}", if on { "en cours" } else { "arrêté" });
                 }
-                Ok(Event::SnapKey { .. }) => {
+                Ok(Event::SnapKey { .. }) | Ok(Event::UiSync(_)) => {
                     last_event = Instant::now();
                 }
                 Ok(Event::MicLevel(_)) => {
@@ -365,12 +370,55 @@ fn app_icon() -> Option<std::sync::Arc<eframe::egui::IconData>> {
         .map(std::sync::Arc::new)
 }
 
-fn launch_gui() -> eframe::Result<()> {
-    // Instance unique : si Razer-Rust tourne déjà (fenêtre ouverte ou repliée près de
-    // l'horloge), on réveille cette instance pour qu'elle montre sa fenêtre et on s'arrête ici.
-    if !tray::claim_or_wake() {
-        return Ok(());
+/// Raison de la fermeture de la fenêtre : réduite près de l'horloge (l'interface graphique est
+/// détruite, le worker de fond continue seul) ou fermeture définitive de l'application.
+pub const EXIT_HIDE: u8 = 0;
+pub const EXIT_QUIT: u8 = 1;
+
+/// Ce qui vit aussi longtemps que l'application, fenêtre ouverte ou non : le canal de commandes
+/// du worker de fond (tant qu'il reste ouvert, le worker tourne), la réception de ses événements
+/// et la raison de la fermeture de la dernière fenêtre.
+pub struct Session {
+    tx: Sender<worker::Command>,
+    rx: Arc<Mutex<Receiver<worker::Event>>>,
+    exit: Arc<AtomicU8>,
+}
+
+/// Ce que la fenêtre emprunte à la session pour parler au worker de fond et annoncer son départ.
+#[derive(Clone)]
+pub struct GuiHandles {
+    pub tx: Sender<worker::Command>,
+    pub rx: Arc<Mutex<Receiver<worker::Event>>>,
+    pub exit: Arc<AtomicU8>,
+}
+
+impl Session {
+    /// Démarre le worker de fond (une seule fois pour toute la vie de l'application).
+    fn start() -> Self {
+        let (tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        worker::spawn(cmd_rx, ev_tx);
+        Self {
+            tx,
+            rx: Arc::new(Mutex::new(ev_rx)),
+            exit: Arc::new(AtomicU8::new(EXIT_QUIT)),
+        }
     }
+
+    fn handles(&self) -> GuiHandles {
+        GuiHandles {
+            tx: self.tx.clone(),
+            rx: self.rx.clone(),
+            exit: self.exit.clone(),
+        }
+    }
+}
+
+/// Ouvre une fenêtre et l'interface graphique, et bloque jusqu'à leur fermeture complète :
+/// à la sortie, fenêtre, contexte OpenGL, polices, textures et mémoire egui ont tous été libérés.
+fn run_window(session: &Session) -> eframe::Result<()> {
+    // Toute fermeture est définitive tant que l'interface n'a pas demandé à être réduite à l'icône.
+    session.exit.store(EXIT_QUIT, Ordering::Release);
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Razer-Rust")
         .with_inner_size([1024.0, 952.0])
@@ -384,16 +432,77 @@ fn launch_gui() -> eframe::Result<()> {
         centered: true,
         ..Default::default()
     };
+    let handles = session.handles();
     eframe::run_native(
         "Razer-Rust",
         options,
-        Box::new(|cc| {
-            // Icône près de l'horloge : la croix de la fenêtre masque l'application au lieu de
-            // la quitter, et l'application continue (réactif, Snap Tap, macros).
-            tray::install(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(cc)))
-        }),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, handles)))),
     )
+}
+
+/// Attend, application réduite à l'icône (aucune fenêtre, aucun contexte graphique en mémoire),
+/// une demande d'afficher la fenêtre (clic sur l'icône, relance de l'exécutable, clic sur une
+/// notification) ou de quitter. Les événements du worker qui arrivent pendant ce temps sont jetés
+/// au fur et à mesure pour que la file ne s'accumule pas (le mode réactif en produit à chaque
+/// image). Renvoie vrai pour rouvrir la fenêtre, faux pour quitter.
+fn wait_in_tray(session: &Session) -> bool {
+    let mut seen = tray::signal_value();
+    loop {
+        if let Ok(g) = session.rx.lock() {
+            while g.try_recv().is_ok() {}
+        }
+        if tray::take_quit() {
+            return false;
+        }
+        if tray::take_show() {
+            return true;
+        }
+        seen = tray::wait_signal(seen, Duration::from_millis(250));
+    }
+}
+
+fn launch_gui() -> eframe::Result<()> {
+    // Instance unique : si Razer-Rust tourne déjà (fenêtre ouverte ou repliée près de
+    // l'horloge), on réveille cette instance pour qu'elle montre sa fenêtre et on s'arrête ici.
+    if !tray::claim_or_wake() {
+        return Ok(());
+    }
+    let session = Session::start();
+    tray::install();
+    let result;
+    loop {
+        let r = run_window(&session);
+        if r.is_err() || session.exit.load(Ordering::Acquire) != EXIT_HIDE {
+            result = r;
+            break;
+        }
+        // Fenêtre fermée : elle a été entièrement détruite (fenêtre, contexte graphique, textures).
+        // Le worker de fond, lui, continue (réactif, Snap Tap, macros, compteur des piles, profils
+        // RGB par jeu) et l'icône près de l'horloge reste en place. On attend ici sans consommer
+        // de processeur qu'on nous demande de rouvrir ou de quitter.
+        if !wait_in_tray(&session) {
+            result = Ok(());
+            break;
+        }
+    }
+    // Fermeture définitive : on retire l'icône, puis on coupe le worker (qui remet l'effet du
+    // clavier s'il le faut et enregistre le compteur des piles) et on attend qu'il ait fini.
+    tray::shutdown();
+    let rx = session.rx.clone();
+    drop(session);
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.lock() {
+            Ok(g) => match g.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            Err(_) => break,
+        }
+    }
+    result
 }
 
 /// En release, l'exe est compilé sans console : on se rattache à celle du terminal parent

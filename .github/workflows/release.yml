@@ -13,7 +13,7 @@ on:
       version:
         description: "Version à publier (ex. 0.5.1)"
         required: true
-        default: "0.5.0"
+        default: "0.6.0"
 
 permissions:
   contents: write
@@ -108,6 +108,12 @@ jobs:
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
 
+            ### Nouveautés de la v0.6.0
+            - **Profils RGB par jeu (clavier)** : une couleur par touche, peinte à la main sur un mini-clavier (par exemple les touches de déplacement en rouge, la capacité et les pings en bleu pour Valorant), associée à l'exécutable du jeu (choisi dans la liste des fenêtres ouvertes ou saisi à la main). Le profil s'affiche tout seul sur le clavier dès que ce jeu est au premier plan, et l'effet d'éclairage choisi revient quand vous le quittez. Razer-Rust ne lit pas les raccourcis des jeux : les couleurs se choisissent touche par touche dans l'application. Un bouton « Appliquer » affiche aussi un profil à la main.
+            - **Snap Tap avec plus de deux touches** : jusqu'à 8 touches surveillées (deux par défaut : positions physiques A / D, affichées Q / D en AZERTY). « + Ajouter une touche » puis la prochaine touche enfoncée est retenue ; « ✕ » retire une touche. La dernière enfoncée est prioritaire et, quand on la relâche, la plus récente des touches encore tenues reprend la main automatiquement.
+            - **Réactif logiciel plus progressif et sans retard** : un appui allume la touche à environ 24 % (4 à 5 appuis rapides, ou une touche tenue un moment, pour atteindre 100 %), et les lectures de la souris (batterie, DPI) ne viennent plus retarder l'affichage des touches.
+            - **Calculateur de piles rechargeables (souris)** : dans la carte Batterie, indiquez la capacité de vos piles (mAh) et l'autonomie d'une charge (heures) ; Razer-Rust estime le pourcentage restant à partir du temps où la souris est connectée et l'application ouverte, et le bouton « J'ai changé les piles » remet le compteur à zéro. C'est une estimation par le temps d'utilisation, indépendante de la jauge de la souris (calibrée pour des piles alcalines).
+            - **Boost de basses du casque** : toujours pas de faux égaliseur. Windows n'offre pas d'API générique pour régler les basses : passez par le logiciel du fabricant de votre casque, Realtek Audio Console ou Equalizer APO. La carte Casque & micro l'explique et ouvre les réglages audio de Windows.
             ### Nouveautés de la v0.5.0
             - **Snap Tap paramétrable, avec réactivation automatique** : choisissez les deux touches à surveiller (par défaut les positions physiques A / D, affichées Q / D en AZERTY ; Échap annule le choix, un bouton remet les touches par défaut). Entre ces deux touches, la dernière enfoncée est prioritaire ; et si vous gardez le doigt sur la première puis relâchez la seconde, elle **reprend aussitôt la main toute seule** (Q tenu, D appuyé puis relâché → Q se réenclenche immédiatement).
             - **Batterie plus fiable avec des piles rechargeables** : le pourcentage calculé par la souris pour des piles alcalines fait des bonds avec des piles NiMH ; Razer-Rust filtre les hausses et grosses baisses isolées (confirmées seulement si la lecture suivante les confirme), garde la dernière valeur connue quand la souris sans fil dort, et relit la batterie après avoir réveillé la souris.

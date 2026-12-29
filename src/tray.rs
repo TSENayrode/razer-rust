@@ -5,15 +5,18 @@
 //!   instance est réveillée pour réafficher sa fenêtre, et l'appelant s'arrête sans rien ouvrir.
 //! - [`install`] : ajoute l'icône et démarre un petit thread qui gère ses clics (clic gauche =
 //!   rouvrir, clic droit = menu « Ouvrir » / « Quitter ») et la recrée si l'explorateur redémarre.
-//! - Le reste de l'application (voir `app.rs`) décide, avec [`available`], de masquer la fenêtre
-//!   au lieu de quitter ; [`notify_background`] affiche une bulle d'explication, [`shutdown`]
-//!   retire l'icône et [`take_show`] / [`take_quit`] transmettent les demandes de l'utilisateur.
+//! - Le fil principal (voir `main.rs`) détruit toute l'interface quand la fenêtre est fermée :
+//!   l'icône et le worker de fond continuent seuls. [`wait_signal`] / [`signal_value`] le
+//!   réveillent sans consommer de processeur quand l'utilisateur veut rouvrir ou quitter.
+//! - Pendant que la fenêtre existe, [`set_ctx`] lui donne le contexte graphique à réveiller ;
+//!   [`take_show`] / [`take_quit`] transmettent les demandes de l'utilisateur, [`notify_background`]
+//!   affiche une bulle d'explication et [`shutdown`] retire l'icône.
 //!
 //! Tout passe par `windows-sys`, sans dépendance supplémentaire.
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use eframe::egui;
@@ -56,8 +59,14 @@ const TIP: &str = "Razer-Rust · cliquez pour rouvrir";
 /// Nombre d'essais (× 120 ms) quand une autre instance semble en train de se fermer.
 const CLAIM_ATTEMPTS: u32 = 6;
 
-/// Contexte egui, pour réveiller l'interface depuis le thread de l'icône.
-static CTX: OnceLock<egui::Context> = OnceLock::new();
+/// Contexte graphique de la fenêtre ouverte (None quand l'application n'est que dans la zone de
+/// notification : l'interface n'existe plus, il n'y a plus rien à réveiller).
+static CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+/// Signal vers la boucle principale : compteur incrémenté à chaque demande d'afficher ou de
+/// quitter, avec son verrou conditionnel pour réveiller l'attente sans la moindre boucle active.
+static SIGNAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+/// Vrai une fois le thread de l'icône lancé (il vit ensuite jusqu'à la fermeture définitive).
+static STARTED: AtomicBool = AtomicBool::new(false);
 /// « Montre la fenêtre » demandé par l'icône ou par une relance de l'exécutable.
 static SHOW: AtomicBool = AtomicBool::new(false);
 /// « Quitte vraiment » demandé par le menu de l'icône.
@@ -86,15 +95,55 @@ fn fill(buf: &mut [u16], s: &str) {
     }
 }
 
-fn wake() {
-    if let Some(ctx) = CTX.get() {
+/// Réveille la fenêtre si elle existe (appelé par le worker quand un événement arrive, et par
+/// l'icône quand on veut rouvrir la fenêtre). Sans fenêtre ouverte, ne fait rien.
+pub fn wake() {
+    let ctx = CTX.lock().ok().and_then(|g| g.clone());
+    if let Some(ctx) = ctx {
         ctx.request_repaint();
     }
 }
 
+/// Donne (ou retire, avec None) le contexte graphique de la fenêtre courante.
+pub fn set_ctx(ctx: Option<egui::Context>) {
+    if let Ok(mut g) = CTX.lock() {
+        *g = ctx;
+    }
+}
+
+/// Valeur actuelle du signal : à passer à `wait_signal` pour attendre le changement suivant.
+pub fn signal_value() -> u64 {
+    SIGNAL.0.lock().map(|g| *g).unwrap_or(0)
+}
+
+/// Attend (sans consommer de processeur) que le signal change ou que le délai expire ; renvoie
+/// la nouvelle valeur du signal.
+pub fn wait_signal(since: u64, timeout: Duration) -> u64 {
+    let Ok(g) = SIGNAL.0.lock() else {
+        std::thread::sleep(timeout);
+        return since;
+    };
+    if *g != since {
+        return *g;
+    }
+    match SIGNAL.1.wait_timeout(g, timeout) {
+        Ok((g, _)) => *g,
+        Err(p) => *p.into_inner().0,
+    }
+}
+
+/// Préviens la boucle principale (et la fenêtre si elle existe) qu'une demande est en attente.
+fn notify_main() {
+    if let Ok(mut n) = SIGNAL.0.lock() {
+        *n = n.wrapping_add(1);
+    }
+    SIGNAL.1.notify_all();
+    wake();
+}
+
 fn request_show() {
     SHOW.store(true, Ordering::Release);
-    wake();
+    notify_main();
 }
 
 fn handle_command(cmd: usize) {
@@ -102,7 +151,7 @@ fn handle_command(cmd: usize) {
         CMD_OPEN => request_show(),
         CMD_QUIT => {
             QUIT.store(true, Ordering::Release);
-            wake();
+            notify_main();
         }
         _ => {}
     }
@@ -171,21 +220,26 @@ pub fn take_quit() -> bool {
 }
 
 /// Installe l'icône près de l'horloge et démarre le thread qui gère ses clics et son menu.
-/// À appeler après `claim_or_wake` (c'est lui qui fournit l'événement de réveil). Attend (au
-/// plus 1,5 s) que l'icône soit en place pour que `available` soit fiable dès la première image.
-pub fn install(ctx: &egui::Context) {
-    let _ = CTX.set(ctx.clone());
-    // Réveil demandé avant que le contexte egui n'existe (relance très précoce) : on redessine.
-    if SHOW.load(Ordering::Acquire) {
-        ctx.request_repaint();
+/// À appeler après `claim_or_wake` (c'est lui qui fournit l'événement de réveil), une seule
+/// fois : les appels suivants ne font rien. Le thread vit jusqu'à la fermeture définitive, même
+/// quand la fenêtre est détruite. Attend (au plus 1,5 s) que l'icône soit en place pour que
+/// `available` soit fiable dès la première image.
+pub fn install() {
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
     }
     let event = WAKE_EVENT.load(Ordering::Acquire);
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("razer-rust-tray".into())
         .spawn(move || tray_thread(event, ready_tx));
-    if spawned.is_ok() {
-        let _ = ready_rx.recv_timeout(Duration::from_millis(1500));
+    match spawned {
+        Ok(_) => {
+            let _ = ready_rx.recv_timeout(Duration::from_millis(1500));
+        }
+        Err(_) => {
+            STARTED.store(false, Ordering::Release);
+        }
     }
 }
 

@@ -1,7 +1,9 @@
 //! Interface graphique (egui) : thème sombre néon, sidebar appareils, cartes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -13,7 +15,9 @@ use crate::audio::AudioState;
 use crate::devices::{DeviceDef, DeviceKind};
 use crate::layout::{self, LayoutInfo};
 use crate::macros::{self, Macro};
+use crate::piles;
 use crate::profiles::{self, ButtonCfg, Profile};
+use crate::rgbprofiles::{self, KeyColor, RgbProfile};
 use crate::razer::{ButtonMap, DpiStage, Effect};
 use crate::reactive::{Frame as LedFrame, ReactiveTune, COLS, ROWS};
 use crate::worker::{ButtonSlot, Command, DeviceState, Event};
@@ -278,6 +282,11 @@ struct Edit {
     reactive_speed: u8,
     reactive_bloom: u8,
     reactive_random: bool,
+    /// Calculateur de piles (souris) : capacité des piles (mAh) et autonomie d'une charge (heures).
+    pile_cap: u32,
+    pile_auto: f32,
+    /// Vrai une fois les valeurs reprises de la configuration enregistrée par le worker.
+    pile_init: bool,
 }
 
 impl Edit {
@@ -300,6 +309,9 @@ impl Edit {
             reactive_speed: 2,
             reactive_bloom: 60,
             reactive_random: true,
+            pile_cap: piles::DEFAULT_CAPACITY_MAH,
+            pile_auto: piles::DEFAULT_AUTONOMY_H,
+            pile_init: false,
         }
     }
 
@@ -314,6 +326,62 @@ impl Edit {
 
     fn uses_color(&self) -> bool {
         matches!(self.effect, Effect::Static | Effect::Breathing | Effect::Reactive)
+    }
+}
+
+/// Durée lisible : « moins d'une minute », « 3 min », « 5 h 20 », « 12 j 04 h ».
+fn duration_label(secs: u64) -> String {
+    let mins = secs / 60;
+    if mins < 1 {
+        "moins d'une minute".to_string()
+    } else if mins < 60 {
+        format!("{mins} min")
+    } else if mins < 60 * 24 {
+        format!("{} h {:02}", mins / 60, mins % 60)
+    } else {
+        format!("{} j {:02} h", mins / 1440, (mins % 1440) / 60)
+    }
+}
+
+/// Édition en cours d'un profil RGB par jeu (couleurs par touche).
+#[derive(Clone)]
+struct RgbEdit {
+    /// Nom du profil d'origine ; None = nouveau profil.
+    original: Option<String>,
+    name: String,
+    exe: String,
+    keys: Vec<KeyColor>,
+    /// Couleur appliquée au clic sur une touche (pinceau).
+    color: [u8; 3],
+    /// Gomme : le clic retire la couleur de la touche.
+    eraser: bool,
+    /// Message d'erreur à afficher (nom vide, doublon…).
+    error: Option<String>,
+}
+
+impl RgbEdit {
+    fn from_profile(p: &RgbProfile) -> Self {
+        Self {
+            original: Some(p.name.clone()),
+            name: p.name.clone(),
+            exe: p.exe.clone(),
+            keys: p.keys.clone(),
+            color: [0x44, 0xD6, 0x2C],
+            eraser: false,
+            error: None,
+        }
+    }
+
+    fn blank() -> Self {
+        Self {
+            original: None,
+            name: String::new(),
+            exe: String::new(),
+            keys: Vec::new(),
+            color: [0x44, 0xD6, 0x2C],
+            eraser: false,
+            error: None,
+        }
     }
 }
 
@@ -332,7 +400,10 @@ struct Toast {
 
 pub struct App {
     tx: Sender<Command>,
-    rx: Receiver<Event>,
+    /// File des événements du worker de fond (partagée avec la session : elle survit à la fenêtre).
+    rx: Arc<Mutex<Receiver<Event>>>,
+    /// Raison de la fermeture de la fenêtre (réduite près de l'horloge ou fermeture définitive).
+    exit: Arc<AtomicU8>,
     states: HashMap<u16, DeviceState>,
     edits: HashMap<u16, Edit>,
     present: Vec<u16>,
@@ -353,12 +424,22 @@ pub struct App {
     mic_watch: bool,
     // -- Clavier : aperçu en direct de l'image réactive --
     live_frame: Option<LedFrame>,
-    // -- Snap Tap logiciel (dernier appui prioritaire entre deux touches choisies), désactivé au démarrage --
+    // -- Snap Tap logiciel (la dernière enfoncée des touches choisies est prioritaire), désactivé au démarrage --
     snap_tap: bool,
-    /// Les deux touches choisies pour le Snap Tap (codes scan, côté gauche puis côté droit).
-    snap_scans: [u16; 2],
-    /// Côté (0 ou 1) dont la touche est en cours de choix : en attente de l'appui suivant.
+    /// Les touches surveillées par le Snap Tap (codes scan ; deux par défaut, jusqu'à SNAP_MAX).
+    snap_scans: Vec<u16>,
+    /// Position dont la touche est en cours de choix (égale au nombre de touches = ajout d'une
+    /// nouvelle touche) : en attente de l'appui suivant.
     snap_capture: Option<usize>,
+    // -- Profils RGB par jeu (clavier) : une couleur par touche, affichée quand le jeu est au premier plan --
+    rgb_auto: bool,
+    rgb_profiles: Vec<RgbProfile>,
+    /// Profil en cours d'édition dans l'interface (nouveau ou existant).
+    rgb_edit: Option<RgbEdit>,
+    /// Fenêtres visibles proposées pour choisir l'exécutable d'un jeu (liste ouverte).
+    rgb_window_pick: Option<Vec<(String, String)>>,
+    /// Nom du profil dont la suppression est en attente de confirmation.
+    confirm_rgb_delete: Option<String>,
     // -- Souris : repère du schéma mis en évidence (survol d'une carte ou d'un repère) --
     hover_hotspot: Option<u8>,
     /// Hauteur commune (mémorisée) des cartes « Batterie » et « Sensibilité » côte à côte.
@@ -372,11 +453,9 @@ pub struct App {
     update_dl_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
     /// Vrai si la vérification en cours a été demandée à la main (sinon, échec discret).
     update_manual: bool,
-    // -- Fenêtre masquée près de l'horloge (l'application continue : réactif, Snap Tap, macros) --
-    hidden: bool,
-    /// Vrai quand l'application doit vraiment se fermer (icône « Quitter », installation d'une
-    /// mise à jour) : la croix de la fenêtre ne la masque alors plus.
-    quit_for_real: bool,
+    // -- Fermeture demandée pour de bon (icône « Quitter », installation d'une mise à jour) :
+    //    la croix de la fenêtre ne la transforme alors plus en passage près de l'horloge. --
+    quitting: bool,
     // -- Photos réelles activées (RAZER_LITE_SCHEMA=1 force les schémas vectoriels de secours) --
     photos: bool,
     // -- Profils JSON de l'appareil sélectionné --
@@ -393,12 +472,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// Construit l'interface pour une nouvelle fenêtre. Le worker de fond, l'icône près de
+    /// l'horloge et les réglages en cours (réactif, Snap Tap…) vivent dans la session et
+    /// survivent à la destruction de la fenêtre : une fenêtre rouverte les retrouve à l'identique.
+    pub fn new(cc: &eframe::CreationContext<'_>, handles: crate::GuiHandles) -> Self {
         setup_style(&cc.egui_ctx);
         load_cjk_font_if_needed(&cc.egui_ctx);
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
-        let (event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
-        crate::worker::spawn(cmd_rx, event_tx, cc.egui_ctx.clone());
+        // Le worker de fond réveille cette fenêtre tant qu'elle existe (plus rien après sa fermeture).
+        crate::tray::set_ctx(Some(cc.egui_ctx.clone()));
+        let crate::GuiHandles { tx: cmd_tx, rx: event_rx, exit } = handles;
         let mut states = HashMap::new();
         let mut edits = HashMap::new();
         for def in crate::devices::all() {
@@ -422,11 +504,15 @@ impl App {
             })
             .unwrap_or(crate::devices::BASILISK.pid);
         let profile_names = if selected == HEADSET_ID || selected == MACROS_ID { Vec::new() } else { profiles::list(selected) };
+        // Profils RGB par jeu enregistrés (fichier %APPDATA%\RazerRust\rgb_profiles.json).
+        let rgb_file = rgbprofiles::load();
+        let (rgb_auto_init, rgb_profiles_init) = (rgb_file.auto, rgb_file.profiles);
         // Vérification de mise à jour en arrière-plan : n'a jamais bloqué le démarrage.
         let update_rx = Some(spawn_update_check(&cc.egui_ctx));
         Self {
             tx: cmd_tx,
             rx: event_rx,
+            exit,
             states,
             edits,
             present: Vec::new(),
@@ -443,8 +529,13 @@ impl App {
             mic_watch: false,
             live_frame: None,
             snap_tap: false,
-            snap_scans: crate::reactive::SNAP_SCANS_DEFAULT,
+            snap_scans: crate::reactive::SNAP_SCANS_DEFAULT.to_vec(),
             snap_capture: None,
+            rgb_auto: rgb_auto_init,
+            rgb_profiles: rgb_profiles_init,
+            rgb_edit: None,
+            rgb_window_pick: None,
+            confirm_rgb_delete: None,
             hover_hotspot: None,
             mouse_row_h: 0.0,
             tex_mouse: Some(cc.egui_ctx.load_texture("photo_souris", egui::ColorImage::from_rgba_unmultiplied([MOUSE_IMG_W, MOUSE_IMG_H], MOUSE_IMG_RGBA), TextureOptions::LINEAR)),
@@ -453,8 +544,7 @@ impl App {
             update_rx,
             update_dl_rx: None,
             update_manual: false,
-            hidden: false,
-            quit_for_real: false,
+            quitting: false,
             photos: std::env::var_os("RAZER_LITE_SCHEMA").is_none(),
             profile_names,
             new_profile_name: String::new(),
@@ -472,7 +562,18 @@ impl App {
     }
 
     fn drain_events(&mut self) {
-        while let Ok(event) = self.rx.try_recv() {
+        // Tous les événements en attente sont pris d'un coup (le verrou de la file n'est tenu
+        // que le temps de la vider).
+        let mut batch = Vec::new();
+        match self.rx.lock() {
+            Ok(g) => {
+                while let Ok(event) = g.try_recv() {
+                    batch.push(event);
+                }
+            }
+            Err(_) => return,
+        }
+        for event in batch {
             match event {
                 Event::Presence(list) => self.present = list,
                 Event::Snapshot(state) => {
@@ -499,6 +600,14 @@ impl App {
                         if let Some(Ok(b)) = &state.brightness {
                             if !edit.bright_dirty {
                                 edit.brightness = *b;
+                            }
+                        }
+                        // Calculateur de piles : valeurs enregistrées reprises une première fois.
+                        if let Some(cfg) = &state.piles {
+                            if !edit.pile_init {
+                                edit.pile_cap = cfg.capacity_mah;
+                                edit.pile_auto = cfg.autonomy_h;
+                                edit.pile_init = true;
                             }
                         }
                         edit.init = true;
@@ -539,10 +648,35 @@ impl App {
                     // Choix d'une touche du Snap Tap terminé : on retient la touche (sauf annulation)
                     // et on réapplique l'état, ce qui réarme le Snap Tap mis en pause pendant le choix.
                     self.snap_capture = None;
-                    if let (Some(scan), true) = (scan, index < 2) {
-                        self.snap_scans[index] = scan;
+                    if let Some(scan) = scan {
+                        if index < self.snap_scans.len() {
+                            self.snap_scans[index] = scan;
+                        } else if index == self.snap_scans.len() && self.snap_scans.len() < crate::reactive::SNAP_MAX {
+                            self.snap_scans.push(scan);
+                        }
                     }
-                    self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans });
+                    self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans.clone() });
+                }
+                Event::UiSync(s) => {
+                    // État gardé par le worker (réactif, Snap Tap) : il fait foi, notamment quand
+                    // la fenêtre vient d'être rouverte après un passage près de l'horloge.
+                    self.snap_tap = s.snap_on;
+                    self.snap_scans = s.snap_scans;
+                    self.snap_capture = s.snap_capture;
+                    if let Some((pid, restore, _rgb, speed)) = s.reactive {
+                        let edit = self.edits.entry(pid).or_insert_with(Edit::new);
+                        edit.effect = restore;
+                        edit.speed = speed;
+                        edit.color_dirty = false;
+                    }
+                    let kb = self.edit(crate::devices::HUNTSMAN.pid);
+                    kb.reactive_speed = s.tune.speed.clamp(1, 4);
+                    kb.reactive_bloom = s.tune.bloom.min(100);
+                    kb.reactive_random = s.tune.random;
+                    if s.reactive.is_some() {
+                        // Pendant le réactif, la couleur affichée est celle du réactif (fixe ou dernière choisie).
+                        kb.color = [s.tune.rgb.0, s.tune.rgb.1, s.tune.rgb.2];
+                    }
                 }
             }
         }
@@ -1592,10 +1726,44 @@ fn error_line(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(12.5).color(WARN));
 }
 
+/// Peint une touche d'un profil RGB (remplace la couleur si la touche en avait déjà une).
+fn set_key_color(keys: &mut Vec<KeyColor>, scan: u16, rgb: [u8; 3]) {
+    match keys.iter_mut().find(|k| k.scan == scan) {
+        Some(k) => k.rgb = rgb,
+        None => keys.push(KeyColor { scan, rgb }),
+    }
+}
+
+/// Ligne cliquable de la liste des fenêtres ouvertes (titre à gauche, exécutable à droite) :
+/// renvoie vrai si elle a été cliquée.
+fn window_row(ui: &mut Ui, title: &str, exe: &str) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), CARD);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        short_name(title),
+        FontId::proportional(12.5),
+        if resp.hovered() { TEXT } else { TEXT_SOFT },
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 6.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        short_name(exe),
+        FontId::proportional(11.0),
+        MUTED,
+    );
+    resp.clicked()
+}
+
 impl eframe::App for App {
-    /// Appelé à chaque passage, fenêtre visible ou non. Fenêtre masquée, eframe ne dessine rien
-    /// et n'appelle que cette fonction : on y suit l'icône près de l'horloge et les
-    /// téléchargements pour pouvoir réafficher la fenêtre ou quitter pour de bon.
+    /// Appelé à chaque passage de l'interface (la fenêtre n'existe que lorsqu'elle est affichée).
+    /// On y suit l'icône près de l'horloge (fermeture définitive demandée, retour au premier plan)
+    /// et la vérification de mise à jour.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tray_events(ctx);
         self.poll_update(ctx);
@@ -1603,10 +1771,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Croix de la fenêtre : on masque dans la zone de notification et l'application continue
-        // (réactif, Snap Tap et macros restent actifs). Refusé pendant un enregistrement de
-        // macro ; sans icône disponible (ou pendant l'arrêt de Windows), on ferme normalement.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_for_real {
+        // Croix de la fenêtre : on laisse la fenêtre se fermer pour de bon et l'interface graphique
+        // est entièrement détruite (fenêtre, contexte graphique, textures) ; l'application continue
+        // près de l'horloge grâce au worker de fond (réactif, Snap Tap, macros, compteur des piles).
+        // Refusé pendant un enregistrement de macro ou un téléchargement de mise à jour ; sans icône
+        // disponible (ou pendant l'arrêt de Windows), on ferme normalement l'application.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             if self.macro_recording {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.toast = Some(Toast {
@@ -1614,18 +1784,26 @@ impl eframe::App for App {
                     text: "Enregistrement de macro en cours : cliquez sur « Arrêter » avant de fermer.".into(),
                     at: Instant::now(),
                 });
-            } else if crate::tray::available() && !crate::tray::system_shutting_down() {
+            } else if self.update_dl_rx.is_some() && !crate::tray::system_shutting_down() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.hide_to_tray(&ctx);
+                self.toast = Some(Toast {
+                    ok: false,
+                    text: "Téléchargement de la mise à jour en cours : attendez la fin avant de fermer la fenêtre.".into(),
+                    at: Instant::now(),
+                });
+            } else if crate::tray::available() && !crate::tray::system_shutting_down() {
+                // La boucle principale (main.rs) verra EXIT_HIDE et attendra le clic sur l'icône.
+                self.exit.store(crate::EXIT_HIDE, Ordering::Release);
+                crate::tray::notify_background();
                 return;
             }
-        }
-        if self.hidden {
-            return;
         }
         if !self.started {
             self.started = true;
             self.send(Command::Refresh);
+            // Réglages gardés par le worker (réactif, Snap Tap, macros) : une fenêtre rouverte
+            // après un passage près de l'horloge les retrouve tels quels.
+            self.send(Command::SyncUi);
         }
         self.drain_events();
         self.poll_update(&ctx);
@@ -1648,9 +1826,15 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // Fermeture de l'interface : si le mode réactif logiciel tourne encore, on remet l'effet
-        // firmware du clavier et on attend brièvement que le thread de fond ait terminé.
-        // Si un mode réactif logiciel tourne encore sur un clavier, on remet l'effet firmware.
+        // La fenêtre disparaît : le worker de fond ne doit plus réveiller d'ancien contexte graphique.
+        crate::tray::set_ctx(None);
+        if self.exit.load(Ordering::Acquire) == crate::EXIT_HIDE {
+            // Réduite près de l'horloge : le worker garde tout (réactif, Snap Tap, compteur des
+            // piles, profils RGB par jeu) et continue exactement comme avant.
+            return;
+        }
+        // Fermeture définitive : si le mode réactif logiciel tourne encore sur un clavier, on remet
+        // l'effet firmware et on attend brièvement que le thread de fond ait traité la demande.
         let active_kbs: Vec<u16> = self
             .states
             .iter()
@@ -1674,7 +1858,11 @@ impl Drop for App {
         let deadline = Instant::now() + Duration::from_millis(900);
         while Instant::now() < deadline {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left.max(Duration::from_millis(1))) {
+            let got = match self.rx.lock() {
+                Ok(g) => g.recv_timeout(left.max(Duration::from_millis(1))),
+                Err(_) => break,
+            };
+            match got {
                 Ok(Event::Toast { .. }) => break,
                 Ok(_) => {}
                 Err(_) => break,
@@ -1699,29 +1887,18 @@ impl App {
     fn tray_events(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand;
         if crate::tray::take_quit() {
-            self.quit_for_real = true;
+            self.quitting = true;
             crate::tray::shutdown();
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
         if crate::tray::take_show() {
-            self.hidden = false;
+            // Fenêtre déjà ouverte (relance de l'exécutable) : on la ramène simplement au premier plan.
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
         }
-    }
-
-    /// Masque la fenêtre près de l'horloge : l'application continue en arrière-plan (réactif,
-    /// Snap Tap et macros ne sont pas interrompus) et une bulle explique comment la rouvrir.
-    fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        if self.hidden {
-            return;
-        }
-        self.hidden = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        crate::tray::notify_background();
     }
 
     /// Suit la vérification de mise à jour (thread de fond) et le téléchargement en cours.
@@ -1762,7 +1939,7 @@ impl App {
                             // L'installateur est lancé : on ferme vraiment Razer-Rust pour qu'il
                             // puisse remplacer l'exécutable, puis il relance la nouvelle version.
                             self.update = UpdateState::Launched(path);
-                            self.quit_for_real = true;
+                            self.quitting = true;
                             crate::tray::shutdown();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -2428,7 +2605,108 @@ impl App {
                     .size(11.0)
                     .color(MUTED),
             );
-        })
+
+            // ---- Calculateur de piles rechargeables (estimation par le temps d'utilisation) ----
+            ui.add_space(10.0);
+            let sep = ui.available_rect_before_wrap();
+            ui.painter().hline(sep.x_range(), sep.top(), Stroke::new(1.0, CARD_BORDER));
+            ui.add_space(10.0);
+            section_label(ui, "CALCULATEUR DE PILES");
+            ui.add_space(4.0);
+            let pid = state.pid;
+            let mut edit = self.edit(pid).clone();
+            if let Some(p) = &state.piles {
+                if !edit.pile_init {
+                    edit.pile_cap = p.capacity_mah;
+                    edit.pile_auto = p.autonomy_h;
+                    edit.pile_init = true;
+                }
+                let mut send_cfg = false;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Capacité des piles (mAh)").size(11.0).color(MUTED));
+                        let r = ui.add(
+                            egui::DragValue::new(&mut edit.pile_cap)
+                                .range(piles::MIN_CAPACITY_MAH..=piles::MAX_CAPACITY_MAH)
+                                .speed(25),
+                        );
+                        if r.changed() {
+                            send_cfg = true;
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Autonomie d'une charge (h)").size(11.0).color(MUTED));
+                        let r = ui.add(
+                            egui::DragValue::new(&mut edit.pile_auto)
+                                .range(piles::MIN_AUTONOMY_H..=piles::MAX_AUTONOMY_H)
+                                .speed(1.0)
+                                .fixed_decimals(0),
+                        );
+                        if r.changed() {
+                            send_cfg = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let est = p.estimate();
+                let ec = if est >= 40.0 {
+                    ACCENT
+                } else if est >= 15.0 {
+                    WARN
+                } else {
+                    DANGER
+                };
+                ui.label(RichText::new(format!("Reste estimé : {:.0} %", est.round())).size(13.5).strong().color(ec));
+                ui.add_space(2.0);
+                // Barre de progression de l'estimation.
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                ui.painter().rect_filled(bar, CornerRadius::same(3), CHIP_BG);
+                let frac = (est / 100.0).clamp(0.0, 1.0);
+                if frac > 0.0 {
+                    let fill = egui::Rect::from_min_size(bar.min, Vec2::new((bar.width() * frac).max(6.0), bar.height()));
+                    ui.painter().rect_filled(fill, CornerRadius::same(3), ec);
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Utilisées : {} · reste environ {}",
+                        duration_label(p.used_secs as u64),
+                        duration_label(p.remaining_secs() as u64)
+                    ))
+                    .size(11.5)
+                    .color(TEXT_SOFT),
+                );
+                if p.changed_at > 0 {
+                    let since = piles::now_secs().saturating_sub(p.changed_at);
+                    ui.label(
+                        RichText::new(format!("Piles en place depuis {}", duration_label(since)))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
+                if let (Some(Ok(meas)), false) = (&battery, charging) {
+                    ui.label(
+                        RichText::new(format!("La souris indique {meas} % (pour comparaison : son calcul est fait pour des piles alcalines)."))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
+                ui.add_space(6.0);
+                if action_button(ui, "J'ai changé les piles", false) {
+                    self.send(Command::PileChanged { pid });
+                }
+                if send_cfg {
+                    self.send(Command::PileConfig { pid, capacity_mah: edit.pile_cap, autonomy_h: edit.pile_auto });
+                }
+            }
+            self.edits.insert(pid, edit);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Estimation calculée à partir du temps où la souris est connectée et Razer-Rust ouvert (il ne compte pas quand l'application est fermée) et de l'autonomie indiquée : c'est une estimation, pas la jauge de la souris.")
+                    .size(11.0)
+                    .color(MUTED),
+            );        })
         .1
     }
 
@@ -3293,22 +3571,26 @@ impl App {
         }
         self.snap_tap_card(ui);
         ui.add_space(10.0);
+        self.rgb_profiles_card(ui);
+        ui.add_space(10.0);
         self.profiles_card(ui, def);
     }
 
     /// Carte « SNAP TAP » : émulation logicielle, le firmware du Huntsman Mini ne le gère pas.
-    /// Dernier appui prioritaire, avec réactivation automatique de l'autre touche si elle est
-    /// toujours tenue au moment où la touche prioritaire est relâchée.
-    /// L'utilisateur choisit les deux touches ; elles sont repérées par leur position physique
-    /// (code scan), donc affichées avec le nom imprimé sur les touches de SA disposition
-    /// (par exemple Q / D sur un clavier AZERTY pour les positions physiques A / D).
+    /// La dernière enfoncée des touches choisies est prioritaire ; si une autre touche surveillée
+    /// est toujours tenue quand on relâche la touche active, la plus récente reprend la main.
+    /// Deux touches par défaut (positions physiques A / D, affichées Q / D en AZERTY) ; on peut en
+    /// ajouter d'autres (jusqu'à SNAP_MAX), chacune étant repérée par son code scan.
     fn snap_tap_card(&mut self, ui: &mut Ui) {
         let on = self.snap_tap;
-        let scans = self.snap_scans;
+        let scans = self.snap_scans.clone();
         let capturing = self.snap_capture;
+        let max = crate::reactive::SNAP_MAX;
         let mut toggle = false;
-        // Some(Some(i)) = lancer le choix du côté i ; Some(None) = annuler le choix en cours.
+        // Some(Some(i)) = lancer le choix de la touche à la position i (i = nombre de touches : ajout) ;
+        // Some(None) = annuler le choix en cours.
         let mut capture: Option<Option<usize>> = None;
+        let mut remove: Option<usize> = None;
         let mut reset = false;
         let info = layout::current();
         let key_name = |scan: u16| -> String {
@@ -3334,14 +3616,15 @@ impl App {
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Le Snap Tap rend la dernière des deux touches choisies immédiatement prioritaire : quand les deux sont tenues, relâcher la première ne coupe plus le déplacement. Si tu gardes le doigt sur la première et que tu relâches la seconde, la première reprend aussitôt la main toute seule (par exemple Q tenu, D appuyé puis relâché : Q se réenclenche).")
+                RichText::new("Le Snap Tap rend la dernière enfoncée des touches choisies immédiatement prioritaire : quand plusieurs sont tenues, relâcher la plus récente ne coupe plus le déplacement. Si tu gardes le doigt sur une autre touche et que tu relâches la touche prioritaire, la plus récente des touches encore tenues reprend aussitôt la main toute seule (par exemple Q tenu, D appuyé puis relâché : Q se réenclenche).")
                     .size(12.5)
                     .color(TEXT_SOFT),
             );
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 ui.label(RichText::new("Touches :").size(12.5).color(TEXT_SOFT));
-                for i in 0..2 {
+                for i in 0..scans.len() {
                     let waiting = capturing == Some(i);
                     let label = if waiting { "Appuie sur une touche…".to_string() } else { key_name(scans[i]) };
                     let text = RichText::new(label)
@@ -3353,34 +3636,59 @@ impl App {
                         .stroke(Stroke::new(1.0, if waiting { ACCENT_BORDER } else { CARD_BORDER }))
                         .corner_radius(10.0)
                         .min_size(Vec2::new(58.0, 34.0));
-                    if ui.add(btn).clicked() {
+                    if ui.add(btn).on_hover_text("Cliquer puis appuyer sur la nouvelle touche").clicked() {
                         capture = Some(if waiting { None } else { Some(i) });
                     }
-                    if i == 0 {
-                        ui.label(RichText::new("↔").size(14.0).color(MUTED));
+                    if scans.len() > 1 {
+                        let x = egui::Button::new(RichText::new("×").size(12.0).color(MUTED))
+                            .fill(CHIP_BG)
+                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                            .corner_radius(8.0)
+                            .min_size(Vec2::new(26.0, 34.0));
+                        if ui.add(x).on_hover_text("Retirer cette touche").clicked() {
+                            remove = Some(i);
+                        }
+                    }
+                }
+                if scans.len() < max {
+                    let waiting_new = capturing == Some(scans.len());
+                    let label = if waiting_new { "Appuie sur une touche…".to_string() } else { "+ Ajouter une touche".to_string() };
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(12.5)
+                            .color(if waiting_new { ACCENT } else { TEXT_SOFT })
+                            .strong(),
+                    )
+                    .fill(if waiting_new { ACCENT_DARK } else { CHIP_BG })
+                    .stroke(Stroke::new(1.0, if waiting_new { ACCENT_BORDER } else { CARD_BORDER }))
+                    .corner_radius(10.0)
+                    .min_size(Vec2::new(58.0, 34.0));
+                    if ui.add(btn).clicked() {
+                        capture = Some(if waiting_new { None } else { Some(scans.len()) });
                     }
                 }
             });
             ui.add_space(4.0);
             if let Some(i) = capturing {
                 ui.label(
-                    RichText::new(format!(
-                        "Appuie maintenant sur la touche à utiliser pour le côté {} (Échap pour annuler).",
-                        if i == 0 { "gauche" } else { "droit" }
-                    ))
+                    RichText::new(if i < scans.len() {
+                        format!("Appuie maintenant sur la nouvelle touche pour remplacer « {} » (Échap pour annuler).", key_name(scans[i]))
+                    } else {
+                        "Appuie maintenant sur la touche à ajouter (Échap pour annuler).".to_string()
+                    })
                     .size(11.5)
                     .color(ACCENT),
                 );
             } else {
                 ui.label(
-                    RichText::new("Clique sur une touche pour la remplacer : la prochaine touche enfoncée est retenue (lettres, chiffres, Espace, Maj, Ctrl… ; les flèches et le pavé numérique ne sont pas gérés).")
+                    RichText::new(format!("Clique sur une touche pour la remplacer, sur « × » pour la retirer, ou sur « + Ajouter une touche » pour en surveiller une de plus ({max} au maximum). La prochaine touche enfoncée est retenue : lettres, chiffres, Espace, Maj, Ctrl… (les flèches et le pavé numérique ne sont pas gérés)."))
                         .size(11.5)
                         .color(MUTED),
                 );
             }
-            if scans != crate::reactive::SNAP_SCANS_DEFAULT && capturing.is_none() {
-                ui.add_space(4.0);
-                let btn = egui::Button::new(RichText::new("Remettre les touches par défaut (A / D physiques)").size(12.0).color(TEXT_SOFT))
+            ui.add_space(4.0);
+            if scans != crate::reactive::SNAP_SCANS_DEFAULT.to_vec() && capturing.is_none() {
+                let btn = egui::Button::new(RichText::new("Remettre les deux touches par défaut (A / D physiques)").size(12.0).color(TEXT_SOFT))
                     .fill(CHIP_BG)
                     .stroke(Stroke::new(1.0, CARD_BORDER))
                     .corner_radius(8.0)
@@ -3388,13 +3696,13 @@ impl App {
                 if ui.add(btn).clicked() {
                     reset = true;
                 }
+                ui.add_space(4.0);
             }
-            ui.add_space(4.0);
             ui.label(
                 RichText::new(if on {
-                    "Activé tant que Razer-Rust est ouvert (même réduit dans la barre des tâches). Seules ces deux touches sont concernées ; la frappe normale n'est pas modifiée."
+                    format!("Activé tant que Razer-Rust est ouvert (même réduit dans la barre des tâches). Seules ces {} touches sont concernées ; la frappe normale n'est pas modifiée.", scans.len())
                 } else {
-                    "Le firmware du Huntsman Mini ne gère pas le Snap Tap : Razer-Rust l'émule par logiciel. Seules ces deux touches sont concernées ; la frappe normale n'est pas modifiée."
+                    "Le firmware du Huntsman Mini ne gère pas le Snap Tap : Razer-Rust l'émule par logiciel. Seules ces touches sont concernées ; la frappe normale n'est pas modifiée.".to_string()
                 })
                 .size(11.5)
                 .color(MUTED),
@@ -3404,16 +3712,445 @@ impl App {
             self.snap_capture = target;
             self.send(Command::SnapTapCapture { index: target });
         }
+        if let Some(i) = remove {
+            let mut new_scans = scans.clone();
+            if i < new_scans.len() && new_scans.len() > 1 {
+                new_scans.remove(i);
+                self.snap_scans = new_scans;
+                if let Some(c) = self.snap_capture {
+                    self.snap_capture = if c == i { None } else if c > i { Some(c - 1) } else { Some(c) };
+                }
+                self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans.clone() });
+            }
+        }
         if reset {
-            self.snap_scans = crate::reactive::SNAP_SCANS_DEFAULT;
-            self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans });
+            self.snap_scans = crate::reactive::SNAP_SCANS_DEFAULT.to_vec();
+            self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans.clone() });
         }
         if toggle {
             self.snap_tap = !on;
-            self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans });
+            self.send(Command::SetSnapTap { on: self.snap_tap, scans: self.snap_scans.clone() });
         }
     }
+    /// Carte « PROFILS RGB PAR JEU » : une couleur par touche, affichée sur le clavier quand le jeu
+    /// associé est au premier plan. Razer-Rust ne lit pas les raccourcis des jeux : les couleurs
+    /// se peignent à la main sur un mini-clavier, puis le profil est appliqué automatiquement.
+    fn rgb_profiles_card(&mut self, ui: &mut Ui) {
+        let auto = self.rgb_auto;
+        let mut auto_val = auto;
+        let profiles = self.rgb_profiles.clone();
+        let confirming = self.confirm_rgb_delete.clone();
+        let mut open_new = false;
+        let mut open_edit: Option<String> = None;
+        let mut apply: Option<String> = None;
+        let mut ask_delete: Option<String> = None;
+        let mut confirm_del: Option<String> = None;
+        let mut cancel_del = false;
+        let mut save_now = false;
+        let mut cancel_edit = false;
+        let mut edit = self.rgb_edit.clone();
+        let mut window_pick = self.rgb_window_pick.clone();
+        let editing = edit.is_some();
+        let at_max = profiles.len() >= rgbprofiles::MAX_PROFILES;
+        let info = layout::current();
 
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "PROFILS RGB PAR JEU");
+                let row_w = ui.available_width();
+                ui.allocate_ui_with_layout(Vec2::new(row_w, 34.0), Layout::right_to_left(Align::Center), |ui| {
+                    pill(ui, &format!("{} / {} profils", profiles.len(), rgbprofiles::MAX_PROFILES), TEXT_SOFT, CHIP_BG, CARD_BORDER);
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Une couleur par touche (par exemple les touches de déplacement en rouge, la capacité et les pings en bleu), affichée sur le clavier quand le jeu associé est au premier plan. L'effet d'éclairage choisi ci-dessus revient dès que vous quittez le jeu.")
+                    .size(12.5)
+                    .color(TEXT_SOFT),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Razer-Rust ne lit pas les raccourcis des jeux (chaque jeu a son propre format) : les couleurs se peignent à la main ci-dessous, touche par touche.")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+            ui.add_space(6.0);
+            ui.checkbox(&mut auto_val, RichText::new("Changer automatiquement de profil quand le jeu est au premier plan").size(12.5).color(TEXT_SOFT))
+                .on_hover_text("Décoché : les profils ne s'affichent que quand vous cliquez sur « Appliquer ».");
+            ui.add_space(8.0);
+
+            // ---- Liste des profils enregistrés ----
+            if profiles.is_empty() {
+                ui.label(RichText::new("Aucun profil pour l'instant : créez-en un pour colorer les touches de votre jeu.").size(12.0).color(MUTED));
+            } else {
+                let mut del: Option<String> = None;
+                ScrollArea::vertical()
+                    .max_height(190.0)
+                    .auto_shrink([false, true])
+                    .id_salt("rgb_profiles_list")
+                    .show(ui, |ui| {
+                        for p in &profiles {
+                            let is_confirm = confirming.as_deref() == Some(p.name.as_str());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&p.name).size(13.0).color(TEXT).strong());
+                                let sub = if p.exe.trim().is_empty() {
+                                    "à la main".to_string()
+                                } else {
+                                    p.exe.clone()
+                                };
+                                ui.label(RichText::new(format!("· {sub} · {} touche(s) colorée(s)", p.keys.len())).size(11.5).color(MUTED));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_confirm {
+                                        if action_button(ui, "Oui, supprimer", false) {
+                                            del = Some(p.name.clone());
+                                        }
+                                        if action_button(ui, "Annuler", false) {
+                                            cancel_del = true;
+                                        }
+                                        ui.label(RichText::new("Supprimer ce profil ?").size(12.0).color(WARN));
+                                    } else {
+                                        if action_button(ui, "Suppr.", false) {
+                                            ask_delete = Some(p.name.clone());
+                                        }
+                                        if action_button(ui, "Appliquer", false) {
+                                            apply = Some(p.name.clone());
+                                        }
+                                        if action_button(ui, "Modifier", false) {
+                                            open_edit = Some(p.name.clone());
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+                if let Some(name) = del {
+                    confirm_del = Some(name);
+                }
+            }
+            if !editing {
+                ui.add_space(4.0);
+                if at_max {
+                    ui.label(
+                        RichText::new(format!("Maximum de {} profils atteint : supprimez-en un pour en créer un autre.", rgbprofiles::MAX_PROFILES))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                } else if action_button(ui, "Nouveau profil", true) {
+                    open_new = true;
+                }
+            }
+
+            // ---- Éditeur de profil (couleurs par touche) ----
+            if let Some(e) = edit.as_mut() {
+                ui.add_space(10.0);
+                let sep = ui.available_rect_before_wrap();
+                ui.painter().hline(sep.x_range(), sep.top(), Stroke::new(1.0, CARD_BORDER));
+                ui.add_space(10.0);
+                match &e.original {
+                    Some(n) => section_label(ui, &format!("MODIFIER LE PROFIL « {n} »")),
+                    None => section_label(ui, "NOUVEAU PROFIL"),
+                }
+                ui.add_space(6.0);
+
+                // Nom du profil.
+                ui.horizontal(|ui| {
+                    ui.add_sized([132.0, 24.0], egui::Label::new(RichText::new("Nom du profil").size(12.5).color(TEXT_SOFT)));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut e.name)
+                            .hint_text("Ex. Valorant, CS2, Fortnite")
+                            .desired_width(280.0)
+                            .char_limit(rgbprofiles::MAX_NAME),
+                    );
+                });
+                ui.add_space(4.0);
+                // Jeu associé (nom de l'exécutable) + choix parmi les fenêtres ouvertes.
+                ui.horizontal(|ui| {
+                    ui.add_sized([132.0, 24.0], egui::Label::new(RichText::new("Jeu (exécutable)").size(12.5).color(TEXT_SOFT)));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut e.exe)
+                            .hint_text("Ex. cs2.exe (vide = à la main)")
+                            .desired_width(280.0)
+                            .char_limit(120),
+                    );
+                    let label = if window_pick.is_some() { "Masquer les fenêtres" } else { "Fenêtres ouvertes…" };
+                    if action_button(ui, label, false) {
+                        // Liste relue à chaque ouverture : elle montre les fenêtres ouvertes à cet instant.
+                        window_pick = if window_pick.is_some() { None } else { Some(rgbprofiles::visible_windows()) };
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Le profil s'affiche quand la fenêtre de ce programme est au premier plan (majuscules et « .exe » sans importance). Laissez vide pour un profil appliqué seulement à la main.")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                if let Some(wins) = window_pick.clone() {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(CHIP_BG)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(10.0)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Fenêtres ouvertes maintenant — cliquez sur celle de votre jeu :").size(11.5).color(TEXT_SOFT));
+                            ui.add_space(4.0);
+                            ScrollArea::vertical()
+                                .max_height(170.0)
+                                .auto_shrink([false, true])
+                                .id_salt("rgb_window_pick")
+                                .show(ui, |ui| {
+                                    if window_row(ui, "Aucun (à la main)", "pas de jeu associé") {
+                                        e.exe.clear();
+                                        window_pick = None;
+                                    }
+                                    for (title, exe) in &wins {
+                                        if window_row(ui, title, exe) {
+                                            e.exe = exe.clone();
+                                            window_pick = None;
+                                        }
+                                    }
+                                });
+                        });
+                }
+
+                ui.add_space(10.0);
+                // Palette + outils de peinture.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.add_sized([132.0, 24.0], egui::Label::new(RichText::new("Couleur du pinceau").size(12.5).color(TEXT_SOFT)));
+                    let current = (e.color[0], e.color[1], e.color[2]);
+                    for c in SWATCHES {
+                        let selected = !e.eraser && current == c;
+                        if swatch(ui, c, selected) {
+                            e.color = [c.0, c.1, c.2];
+                            e.eraser = false;
+                        }
+                    }
+                    if egui::color_picker::color_edit_button_srgb(ui, &mut e.color).changed() {
+                        e.eraser = false;
+                    }
+                    let gomme = egui::Button::new(
+                        RichText::new("Gomme").size(12.5).color(if e.eraser { BG } else { TEXT_SOFT }).strong(),
+                    )
+                    .fill(if e.eraser { ACCENT } else { CHIP_BG })
+                    .stroke(if e.eraser { Stroke::NONE } else { Stroke::new(1.0, CARD_BORDER) })
+                    .corner_radius(10.0)
+                    .min_size(Vec2::new(0.0, 28.0));
+                    if ui.add(gomme).on_hover_text("Un clic sur une touche retire sa couleur").clicked() {
+                        e.eraser = !e.eraser;
+                    }
+                    let clear = egui::Button::new(RichText::new("Tout effacer").size(12.5).color(TEXT_SOFT))
+                        .fill(CHIP_BG)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(10.0)
+                        .min_size(Vec2::new(0.0, 28.0));
+                    if ui.add(clear).clicked() {
+                        e.keys.clear();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if e.eraser {
+                        "Gomme active : cliquez (ou glissez) sur les touches pour retirer leur couleur."
+                    } else {
+                        "Cliquez ou glissez sur les touches ci-dessous pour les peindre avec la couleur choisie ; un clic droit (ou la gomme) retire la couleur. Les touches non peintes restent éteintes."
+                    })
+                    .size(11.5)
+                    .color(if e.eraser { ACCENT } else { MUTED }),
+                );
+                ui.add_space(8.0);
+
+                // Mini-clavier cliquable (positions réelles des touches du Huntsman Mini, lettres de
+                // la disposition du PC). Un seul widget pour tout le clavier : le clic et le glissé
+                // peignent la touche qui se trouve sous le pointeur.
+                let avail = ui.available_width().clamp(280.0, 720.0);
+                let unit = avail / 15.0;
+                let pitch = unit * 1.14;
+                let h = pitch * 4.0 + unit + 4.0;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, h), Sense::click_and_drag());
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                let p = ui.painter_at(rect);
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                let secondary_click = ui.input(|i| i.pointer.secondary_clicked());
+                let pointer = ui.ctx().pointer_hover_pos().filter(|pos| rect.contains(*pos));
+                let painting = pointer.is_some()
+                    && primary_down
+                    && (resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged());
+                let erasing = pointer.is_some() && !painting && secondary_click && resp.hovered();
+                let paint_pos = if painting || erasing { pointer } else { None };
+                let key_rect = |r: usize, k: f32, span: f32| -> egui::Rect {
+                    let x = rect.left() + k * unit + 1.5;
+                    let y = rect.top() + pitch * r as f32 + 1.5;
+                    egui::Rect::from_min_size(Pos2::new(x, y), Vec2::new((span * unit - 3.0).max(6.0), unit - 3.0))
+                };
+                for r in 0..ROWS {
+                    for c in 0..COLS {
+                        let Some((k, span)) = kb_geometry(r, c) else { continue };
+                        let label = info.labels.get(r).and_then(|row| row.get(c)).map(|s| s.as_str()).unwrap_or("");
+                        if label.is_empty() {
+                            continue;
+                        }
+                        let kr = key_rect(r, k, span);
+                        let hovered = pointer.map(|pos| kr.contains(pos)).unwrap_or(false);
+                        let scan = crate::reactive::scan_of_cell(r, c);
+                        // Peinture (ou gomme) de la touche sous le pointeur.
+                        if let (Some(s), Some(pos)) = (scan, paint_pos) {
+                            if kr.contains(pos) {
+                                if painting {
+                                    if e.eraser {
+                                        e.keys.retain(|kc| kc.scan != s);
+                                    } else {
+                                        set_key_color(&mut e.keys, s, e.color);
+                                    }
+                                } else if erasing {
+                                    e.keys.retain(|kc| kc.scan != s);
+                                }
+                            }
+                        }
+                        let cur = scan.and_then(|s| e.keys.iter().find(|kc| kc.scan == s).map(|kc| kc.rgb));
+                        let (fill, stroke, tcol) = match cur {
+                            Some([rr, gg, bb]) => {
+                                let lum = 0.299 * rr as f32 + 0.587 * gg as f32 + 0.114 * bb as f32;
+                                (
+                                    Color32::from_rgb(rr, gg, bb),
+                                    Stroke::new(
+                                        1.0,
+                                        if hovered {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 140)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 60)
+                                        },
+                                    ),
+                                    if lum > 120.0 { BG } else { TEXT },
+                                )
+                            }
+                            None => (
+                                Color32::from_rgba_unmultiplied(10, 13, 17, 230),
+                                Stroke::new(
+                                    1.0,
+                                    if hovered {
+                                        ACCENT_BORDER
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                    },
+                                ),
+                                TEXT_SOFT,
+                            ),
+                        };
+                        p.rect(kr, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+                        let n = label.chars().count();
+                        let fs = if n >= 5 {
+                            (unit * 0.215).clamp(7.0, 11.5)
+                        } else if n >= 3 {
+                            (unit * 0.27).clamp(8.0, 13.0)
+                        } else {
+                            (unit * 0.36).clamp(9.0, 16.0)
+                        };
+                        p.text(kr.center(), Align2::CENTER_CENTER, label, FontId::proportional(fs), tcol);
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Aperçu du clavier avec la disposition de votre PC ; les touches colorées s'allument sur le clavier avec la couleur choisie.")
+                        .size(10.5)
+                        .color(MUTED),
+                );
+
+                if let Some(err) = &e.error {
+                    ui.add_space(6.0);
+                    error_line(ui, err);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "Enregistrer", true) {
+                        match rgbprofiles::valid_name(&e.name) {
+                            Ok(clean) => {
+                                let dup = profiles.iter().any(|q| {
+                                    q.name.eq_ignore_ascii_case(&clean) && e.original.as_deref() != Some(q.name.as_str())
+                                });
+                                if dup {
+                                    e.error = Some(format!("Un profil s'appelle déjà « {clean} » : choisissez un autre nom."));
+                                } else {
+                                    e.name = clean;
+                                    e.error = None;
+                                    save_now = true;
+                                }
+                            }
+                            Err(msg) => e.error = Some(msg),
+                        }
+                    }
+                    if action_button(ui, "Annuler", false) {
+                        cancel_edit = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{} touche(s) colorée(s)", e.keys.len())).size(11.0).color(MUTED));
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Tant que vous modifiez un profil, c'est l'effet d'éclairage choisi ci-dessus qui reste affiché sur le clavier. Un clic sur « Appliquer » (ou le retour du jeu au premier plan) montre le profil tel qu'il est enregistré.")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
+        });
+
+        // ---- Application des actions (hors de la carte pour ne pas emprunter self deux fois) ----
+        if open_new {
+            edit = Some(RgbEdit::blank());
+            window_pick = None;
+        } else if let Some(name) = open_edit {
+            edit = profiles.iter().find(|p| p.name == name).map(RgbEdit::from_profile);
+            window_pick = None;
+        } else if save_now {
+            if let Some(e) = edit.take() {
+                let raw = e.exe.trim().trim_matches('"');
+                let exe = raw.rsplit(['\\', '/']).next().unwrap_or(raw).trim().to_string();
+                let p = RgbProfile { name: e.name.clone(), exe, keys: e.keys };
+                let mut list = self.rgb_profiles.clone();
+                match e.original.as_ref().and_then(|o| list.iter().position(|q| &q.name == o)) {
+                    Some(i) => list[i] = p,
+                    None => {
+                        if list.len() < rgbprofiles::MAX_PROFILES {
+                            list.push(p);
+                        }
+                    }
+                }
+                self.rgb_profiles = list;
+                self.send(Command::SaveRgbProfiles { auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
+                window_pick = None;
+            }
+        } else if cancel_edit {
+            edit = None;
+            window_pick = None;
+        }
+        self.rgb_edit = edit;
+        self.rgb_window_pick = window_pick;
+        if auto_val != auto {
+            self.rgb_auto = auto_val;
+            self.send(Command::SaveRgbProfiles { auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
+        }
+        if let Some(name) = apply {
+            self.send(Command::ApplyRgbProfile { name });
+        }
+        if let Some(name) = ask_delete {
+            self.confirm_rgb_delete = Some(name);
+        }
+        if cancel_del {
+            self.confirm_rgb_delete = None;
+        }
+        if let Some(name) = confirm_del {
+            self.confirm_rgb_delete = None;
+            self.rgb_profiles.retain(|p| p.name != name);
+            // Un profil supprimé ne peut plus être modifié : on ferme l'éditeur s'il était ouvert.
+            if self.rgb_edit.as_ref().and_then(|e| e.original.as_deref()) == Some(name.as_str()) {
+                self.rgb_edit = None;
+                self.rgb_window_pick = None;
+            }
+            self.send(Command::SaveRgbProfiles { auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
+        }
+    }
     // -- Réactif logiciel (clavier) --
     fn reactive_card(&mut self, ui: &mut Ui, state: &DeviceState, def: &DeviceDef) {
         let pid = def.pid;
@@ -3443,7 +4180,7 @@ impl App {
             ui.add_space(2.0);
             if active {
                 ui.label(
-                    RichText::new("Activé : tapez sur le clavier. Chaque appui allume la touche d'une couleur (aléatoire par défaut, ou fixe) ; plus vous martelez la même touche, plus elle monte jusqu'à 100 % et diffuse sa couleur sur les touches voisines, puis tout s'éteint doucement.")
+                    RichText::new("Activé : tapez sur le clavier. Chaque appui allume la touche d'une couleur (aléatoire par défaut, ou fixe) ; la montée est progressive (environ 24 % par appui : 4 à 5 appuis rapides, ou une touche tenue un moment, pour atteindre 100 %), puis la couleur se diffuse sur les touches voisines et tout s'éteint doucement.")
                         .size(12.5)
                         .color(TEXT_SOFT),
                 );
@@ -3455,7 +4192,7 @@ impl App {
                 );
             } else {
                 ui.label(
-                    RichText::new("Chaque appui allume la touche avec une couleur aléatoire (ou une couleur fixe au choix) ; la répéter fait monter la luminosité jusqu'à 100 % et diffuse la couleur en halo sur les touches voisines, puis tout s'éteint doucement. Remplace l'effet choisi ci-dessus pendant l'activation et s'affiche en direct dans le schéma.")
+                    RichText::new("Chaque appui allume la touche avec une couleur aléatoire (ou une couleur fixe au choix). La montée est progressive : environ 24 % par appui, 4 à 5 appuis rapides (ou une touche tenue un moment) pour atteindre 100 % et diffuser la couleur en halo sur les touches voisines, puis tout s'éteint doucement. Remplace l'effet choisi ci-dessus pendant l'activation et s'affiche en direct dans le schéma.")
                         .size(12.5)
                         .color(MUTED),
                 );
