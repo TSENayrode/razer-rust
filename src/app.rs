@@ -26,6 +26,8 @@ use crate::worker::{ButtonSlot, Command, DeviceState, Event};
 const MACROS_ID: u16 = 0xFFFE;
 /// Identifiant réservé de l'écran de recherche de connexion (aucun appareil Razer détecté).
 const WELCOME_ID: u16 = 0xFFFD;
+/// Identifiant réservé de l'outil « Sauvegarde » (exporter / importer les données), hors appareils Razer.
+const BACKUP_ID: u16 = 0xFFFC;
 
 // ---- Photos réelles des appareils (incorporées dans l'exécutable, aucune image externe requise) ----
 // Souris : Basilisk V3 X HyperSpeed détourée (355 × 608, RGBA). Clavier : Huntsman Mini (840 × 301, RGBA).
@@ -402,6 +404,14 @@ struct Toast {
     at: Instant,
 }
 
+/// Importation en attente de confirmation : fichier choisi et résumé de son contenu.
+#[derive(Clone)]
+struct PendingImport {
+    path: String,
+    nom: String,
+    resume: Vec<String>,
+}
+
 pub struct App {
     tx: Sender<Command>,
     /// File des événements du worker de fond (partagée avec la session : elle survit à la fenêtre).
@@ -469,6 +479,8 @@ pub struct App {
     /// Raccourci choisi pour la macro en cours de création (0 = aucun, sinon F6–F12).
     new_macro_hotkey: u16,
     confirm_macro_delete: Option<String>,
+    // -- Outil « Sauvegarde » : importation en attente de confirmation --
+    pending_import: Option<PendingImport>,
 }
 
 impl App {
@@ -496,14 +508,16 @@ impl App {
                 let v = v.trim();
                 if v.eq_ignore_ascii_case("macros") {
                     Some(MACROS_ID)
+                } else if v.eq_ignore_ascii_case("sauvegarde") {
+                    Some(BACKUP_ID)
                 } else {
                     u16::from_str_radix(v.trim_start_matches("0x"), 16).ok()
                 }
             })
-            .filter(|pid| *pid == MACROS_ID || crate::devices::all().iter().any(|d| d.pid == *pid));
+            .filter(|pid| *pid == MACROS_ID || *pid == BACKUP_ID || crate::devices::all().iter().any(|d| d.pid == *pid));
         let welcome = env_selected.is_none();
         let selected = env_selected.unwrap_or(crate::devices::BASILISK.pid);
-        let profile_names = if selected == MACROS_ID { Vec::new() } else { profiles::list(selected) };
+        let profile_names = if selected == MACROS_ID || selected == BACKUP_ID { Vec::new() } else { profiles::list(selected) };
         // Profils RGB par jeu enregistrés (fichier %APPDATA%\RazerRust\rgb_profiles.json).
         let rgb_file = rgbprofiles::load();
         let (rgb_enabled_init, rgb_auto_init, rgb_profiles_init) = (rgb_file.enabled, rgb_file.auto, rgb_file.profiles);
@@ -549,6 +563,7 @@ impl App {
             new_macro_name: String::new(),
             new_macro_hotkey: 0,
             confirm_macro_delete: None,
+            pending_import: None,
         }
     }
 
@@ -561,9 +576,10 @@ impl App {
         self.selected = pid;
         self.welcome = false;
         // La carte « Profils » affiche les profils enregistrés sur disque pour cet appareil.
-        self.profile_names = if pid == MACROS_ID { Vec::new() } else { profiles::list(pid) };
+        self.profile_names = if pid == MACROS_ID || pid == BACKUP_ID { Vec::new() } else { profiles::list(pid) };
         self.confirm_delete = None;
         self.confirm_macro_delete = None;
+        self.pending_import = None;
     }
 
     /// La liste des appareils Razer branchés vient de changer. Sans aucun appareil, on n'affiche que
@@ -572,7 +588,7 @@ impl App {
     fn on_presence(&mut self, list: Vec<u16>) {
         let was_empty = self.present.is_empty();
         self.present = list;
-        let on_tool = self.selected == MACROS_ID;
+        let on_tool = self.selected == MACROS_ID || self.selected == BACKUP_ID;
         if self.present.is_empty() {
             if !on_tool {
                 self.welcome = true;
@@ -681,6 +697,24 @@ impl App {
                     if s.reactive.is_some() {
                         // Pendant le réactif, la couleur affichée est celle du réactif (fixe ou dernière choisie).
                         kb.color = [s.tune.rgb.0, s.tune.rgb.1, s.tune.rgb.2];
+                    }
+                }
+                Event::DataReloaded => {
+                    // Une sauvegarde vient d'être importée : profils RGB, piles et profils de
+                    // l'appareil affiché sont relus du disque (les macros arrivent par Macros,
+                    // l'appui long par UiSync).
+                    let rgb_file = rgbprofiles::load();
+                    self.rgb_enabled = rgb_file.enabled;
+                    self.rgb_auto = rgb_file.auto;
+                    self.rgb_profiles = rgb_file.profiles;
+                    self.rgb_edit = None;
+                    self.rgb_window_pick = None;
+                    self.confirm_rgb_delete = None;
+                    self.profile_names = if self.selected == BACKUP_ID { Vec::new() } else { profiles::list(self.selected) };
+                    let book = piles::PileBook::load();
+                    for (pid, edit) in self.edits.iter_mut() {
+                        edit.pile_cap = book.get(*pid).capacity_mah;
+                        edit.pile_init = true;
                     }
                 }
             }
@@ -1833,6 +1867,7 @@ impl eframe::App for App {
         self.main_panel(ui);
         self.confirm_delete_modal(&ctx);
         self.confirm_macro_delete_modal(&ctx);
+        self.confirm_import_modal(&ctx);
         self.toast_layer(&ctx);
     }
 }
@@ -2122,6 +2157,11 @@ impl App {
                 if device_row(ui, "Macros", &macros_sub, macros_on, !self.welcome && self.selected == MACROS_ID).clicked() {
                     clicked = Some(MACROS_ID);
                 }
+                ui.add_space(6.0);
+                // Outil « Sauvegarde » : exporter / importer toutes les données dans un seul fichier.
+                if device_row(ui, "Sauvegarde", "Exporter · Importer", true, !self.welcome && self.selected == BACKUP_ID).clicked() {
+                    clicked = Some(BACKUP_ID);
+                }
                 if let Some(pid) = clicked {
                     if pid == WELCOME_ID {
                         self.welcome = true;
@@ -2160,6 +2200,10 @@ impl App {
                 }
                 if pid == MACROS_ID {
                     self.macros_panel(ui);
+                    return;
+                }
+                if pid == BACKUP_ID {
+                    self.backup_panel(ui);
                     return;
                 }
                 let state = self.states.get(&pid).cloned();
@@ -4463,6 +4507,139 @@ impl App {
 
     // -- Macros (pseudo-appareil « Macros ») --
     /// Panneau principal de la vue « Macros » : titre, état, puis la liste et le formulaire.
+    // -- Outil « Sauvegarde » : exporter / importer toutes les données dans un seul fichier --
+    fn backup_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Sauvegarde").size(22.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            pill(ui, "OUTIL", TEXT_SOFT, CHIP_BG, CARD_BORDER);
+        });
+        ui.add_space(14.0);
+        // Contenu enregistré sur cet ordinateur (lecture seule des fichiers de %APPDATA%\RazerRust).
+        let local = crate::backup::resume_local();
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // -- Exporter --
+            card(ui, |ui| {
+                section_label(ui, "EXPORTER MES RÉGLAGES");
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Rassemble dans un seul fichier tout ce que Razer-Rust enregistre sur cet ordinateur : profils de réglages des appareils, réglages remis après une veille, calculateur de piles des souris, raccourcis d'appui long, profils RGB par jeu et macros. Copiez ensuite ce fichier sur l'autre ordinateur (clé USB, dossier partagé, cloud…) et importez-le depuis la page Sauvegarde.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.add_space(10.0);
+                if local.est_vide() {
+                    ui.label(
+                        RichText::new("Rien n'est encore enregistré sur cet ordinateur (ni profil, ni réglage, ni macro) : il n'y a rien à exporter pour l'instant.")
+                            .size(12.5)
+                            .color(WARN),
+                    );
+                } else {
+                    section_label(ui, "CONTENU DE CET ORDINATEUR");
+                    ui.add_space(3.0);
+                    for ligne in local.resume() {
+                        ui.label(RichText::new(format!("· {ligne}")).size(12.5).color(TEXT_SOFT));
+                    }
+                    ui.add_space(10.0);
+                    if action_button(ui, "Exporter mes réglages…", true) {
+                        // Boîte de dialogue Windows « Enregistrer sous » (bloquante le temps du choix).
+                        if let Some(path) = crate::backup::pick_export_path() {
+                            self.send(Command::ExportBackup { path });
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("L'export ne modifie rien sur cet ordinateur : ni les réglages des appareils, ni les fichiers enregistrés.")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                }
+            });
+            ui.add_space(14.0);
+            // -- Importer --
+            card(ui, |ui| {
+                section_label(ui, "IMPORTER UNE SAUVEGARDE");
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Choisissez un fichier de sauvegarde Razer-Rust venant d'un autre ordinateur (ou d'une sauvegarde précédente). Son contenu est d'abord vérifié, puis un aperçu vous est montré avant de confirmer : rien n'est remplacé sans votre accord.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.add_space(10.0);
+                if action_button(ui, "Importer une sauvegarde…", false) {
+                    // Boîte de dialogue Windows « Ouvrir » (bloquante le temps du choix).
+                    if let Some(path) = crate::backup::pick_import_path() {
+                        match crate::backup::lire(std::path::Path::new(&path)) {
+                            Ok((contenu, _)) => {
+                                self.pending_import = Some(PendingImport {
+                                    nom: crate::backup::nom_fichier(&path),
+                                    path,
+                                    resume: contenu.resume(),
+                                });
+                            }
+                            Err(e) => {
+                                self.toast = Some(Toast {
+                                    ok: false,
+                                    text: format!("Import impossible : {e}"),
+                                    at: Instant::now(),
+                                });
+                            }
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("À l'import, chaque catégorie présente dans la sauvegarde (profils d'un appareil, réglages, piles, appui long, profils RGB, macros) remplace celle de cet ordinateur ; ce qui n'y est pas n'est pas modifié. Aucun réglage n'est envoyé aux appareils : les réglages importés s'appliqueront au prochain réveil de l'ordinateur ou en appliquant un profil.")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            });
+            ui.add_space(8.0);
+        });
+    }
+
+    /// Confirmation avant d'importer une sauvegarde : aperçu de son contenu et conséquences.
+    fn confirm_import_modal(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.pending_import.clone() else { return };
+        let mut close = false;
+        let mut confirmed = false;
+        egui::Window::new("Importer une sauvegarde")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(Frame::new().fill(CARD).stroke(Stroke::new(1.0, CARD_BORDER)).corner_radius(16.0).inner_margin(Margin::same(18)))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new(format!("Importer « {} » ?", p.nom)).size(13.5).strong().color(TEXT));
+                ui.add_space(6.0);
+                ui.label(RichText::new("La sauvegarde contient :").size(12.5).color(MUTED));
+                for ligne in &p.resume {
+                    ui.label(RichText::new(format!("· {ligne}")).size(12.5).color(TEXT_SOFT));
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Sur cet ordinateur, chaque catégorie présente dans la sauvegarde remplace entièrement la même catégorie (par exemple, tous les profils d'un appareil) ; ce qui n'y est pas n'est pas modifié. Les réglages des appareils ne changent pas tant qu'aucun profil n'est appliqué.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "Importer", true) {
+                        confirmed = true;
+                        close = true;
+                    }
+                    if action_button(ui, "Annuler", false) {
+                        close = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.send(Command::ImportBackup { path: p.path });
+        }
+        if close {
+            self.pending_import = None;
+        }
+    }
     fn macros_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Macros").size(22.0).strong().color(TEXT));

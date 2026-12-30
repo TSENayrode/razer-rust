@@ -13,7 +13,7 @@ on:
       version:
         description: "Version à publier (ex. 0.5.1)"
         required: true
-        default: "0.7.6"
+        default: "0.7.7"
 
 permissions:
   contents: write
@@ -108,6 +108,10 @@ jobs:
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
 
+            ### Nouveautés de la v0.7.7
+            - **Sauvegarde : exporter et importer toutes ses données** : nouvelle page « Sauvegarde » dans la barre latérale (sous « Macros »). « Exporter mes réglages… » rassemble dans un seul fichier `.json` tout ce que Razer-Rust enregistre sur cet ordinateur : profils de réglages des appareils, réglages remis après une veille (`settings.json`), calculateur de piles des souris (`piles.json`), raccourcis d'appui long (`mouse_hold.json`), profils RGB par jeu (`rgb_profiles.json`) et macros (`macros.json`). Copiez ce fichier sur un autre ordinateur (clé USB, dossier partagé, cloud…) puis cliquez sur « Importer une sauvegarde… » dans la même page.
+            - **Import vérifié et confirmé** : le fichier choisi est d'abord entièrement contrôlé (application, format, contenu de chaque catégorie, taille maximale de 4 Mo) ; s'il est abîmé ou étranger à Razer-Rust, il est refusé sans rien modifier. S'il est valide, un aperçu de son contenu s'affiche et rien n'est remplacé avant le clic sur « Importer ».
+            - **Ce qui est remplacé** : chaque catégorie présente dans la sauvegarde remplace entièrement la même catégorie sur l'ordinateur (par exemple les profils d'un appareil) ; ce qui n'y est pas n'est pas modifié. Les macros, les profils RGB par jeu, les piles et l'appui long sont rechargés immédiatement ; les réglages importés ne sont pas envoyés aux appareils au moment de l'import : ils s'appliquent au prochain réveil de l'ordinateur ou en appliquant un profil.
             ### Nouveautés de la v0.7.6
             - **Remise automatique des réglages après une veille** : quand l'ordinateur sort de veille ou d'hibernation, ou quand la souris sans fil se rendort puis répond de nouveau, Razer-Rust le remarque tout seul (moins d'une seconde après le réveil) et remet sur chaque appareil les réglages que vous lui aviez appliqués : éclairage choisi, luminosité, sensibilité DPI et étages, taux de sondage, boutons. Plus besoin de rouvrir l'application ni de réappliquer quoi que ce soit. Les essais sont silencieux, espacés de 400 ms et limités à 25 secondes ; seuls les réglages qui ont changé sur l'appareil sont réécrits, et un étage DPI choisi avec le bouton physique de la souris est respecté.
             - **Réglages enregistrés dans `settings.json`** : les derniers réglages appliqués à chaque appareil sont conservés dans `%APPDATA%\RazerRust\settings.json` (ils s'ajoutent aux profils, macros, piles et profils RGB par jeu). Au premier contact avec un appareil qui n'a encore aucun réglage enregistré (installation neuve ou mise à jour), Razer-Rust reprend son état actuel (luminosité, DPI, étages, sondage, boutons) pour pouvoir le remettre tel quel dès la première veille. L'effet d'éclairage, illisible sur ces appareils, est enregistré dès que vous en appliquez un depuis Razer-Rust.

@@ -134,6 +134,14 @@ impl PileBook {
         let text = serde_json::to_string_pretty(self).map_err(|e| format!("Écriture impossible : {e}"))?;
         fs::write(path(), text).map_err(|e| format!("Écriture impossible : {e}"))
     }
+
+    /// Souris dont les piles sont configurées, avec la capacité enregistrée (PID, mAh), triées par PID.
+    pub fn capacites(&self) -> Vec<(u16, u32)> {
+        self.mice
+            .iter()
+            .filter_map(|(k, v)| u16::from_str_radix(k, 16).ok().map(|pid| (pid, v.capacity_mah)))
+            .collect()
+    }
 }
 
 /// Ajoute `secs` secondes d'utilisation aux piles d'une souris (si la date de changement n'est

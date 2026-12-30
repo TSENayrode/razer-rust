@@ -178,6 +178,12 @@ pub fn valid_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// Lit les profils depuis le texte d'un fichier `<pid>.json`. None si le texte n'est pas un
+/// fichier de profils valide.
+pub fn depuis_texte(text: &str) -> Option<Vec<Profile>> {
+    serde_json::from_str::<FileData>(text).ok().map(|d| d.profiles)
+}
+
 fn read_file(pid: u16) -> FileData {
     fs::read_to_string(file_path(pid))
         .ok()

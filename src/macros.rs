@@ -102,7 +102,14 @@ fn file_path() -> std::path::PathBuf {
 /// Charge les macros enregistrées (liste vide si le fichier est absent ou illisible).
 pub fn load() -> Vec<Macro> {
     let Ok(text) = std::fs::read_to_string(file_path()) else { return Vec::new() };
-    let Ok(mut file) = serde_json::from_str::<MacroFile>(&text) else { return Vec::new() };
+    depuis_texte(&text).unwrap_or_default()
+}
+
+/// Lit une liste de macros depuis le texte d'un fichier `macros.json` (mêmes règles que `load` :
+/// événements tronqués, noms nettoyés, raccourci inconnu retiré). None si le texte n'est pas un
+/// fichier de macros valide.
+pub fn depuis_texte(text: &str) -> Option<Vec<Macro>> {
+    let mut file = serde_json::from_str::<MacroFile>(text).ok()?;
     for m in file.macros.iter_mut() {
         m.events.truncate(MAX_EVENTS);
         m.name = m.name.trim().chars().take(32).collect();
@@ -111,7 +118,7 @@ pub fn load() -> Vec<Macro> {
         }
     }
     file.macros.retain(|m| !m.name.is_empty());
-    file.macros
+    Some(file.macros)
 }
 
 /// Écrit toutes les macros (écriture atomique : fichier temporaire puis renommage).

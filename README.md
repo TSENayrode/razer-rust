@@ -16,6 +16,7 @@
 | **Snap Tap** | Dernier appui prioritaire entre **les touches au choix** (deux par défaut : les positions physiques **A / D** du clavier, affichées Q / D en AZERTY ; jusqu'à **8 touches**) ; si une autre touche surveillée est toujours tenue quand on relâche la touche prioritaire, la plus récente **reprend la main automatiquement** |
 | **Profils RGB par jeu** | Une **couleur par touche**, peinte à la main sur un mini-clavier, affichée automatiquement sur le clavier quand le jeu associé (par nom d'exécutable ou par dossier, bouton « Parcourir… ») est au premier plan ; il passe avant le réactif logiciel, et l'effet d'éclairage choisi revient quand on le quitte |
 | **Macros** | Enregistrement d'une suite de touches avec ses délais, lecture fidèle depuis l'application ou par un **raccourci global F6–F12** |
+| **Sauvegarde** | Export de **toutes les données** de Razer-Rust dans **un seul fichier** `.json` (profils des appareils, réglages remis après une veille, calculateur de piles, appui long, profils RGB par jeu, macros) puis import sur un autre ordinateur, avec aperçu et confirmation avant de remplacer quoi que ce soit |
 | **Produits Razer détectés** | Tout autre produit Razer branché est reconnu automatiquement et listé avec un **schéma vectoriel générique** |
 | **Profils** | Enregistrement des réglages complets de chaque appareil, application en un clic, ré-application automatique du dernier profil au démarrage |
 | **Veille et réveil** | Un ordinateur qui sort de veille (ou d'hibernation), une souris sans fil qui se rendort puis répond de nouveau : les réglages appliqués à chaque appareil (éclairage, luminosité, DPI et étages, taux de sondage, boutons) sont **remis automatiquement en quelques secondes**, sans rien rouvrir ni cliquer (voir « Vos données » ci-dessous) |
@@ -156,7 +157,7 @@ Variables d'environnement (les noms `RAZER_LITE_*` sont conservés pour la compa
 
 | Variable | Effet |
 |---|---|
-| `RAZER_LITE_SELECT=00b9` (ou `0257`, `macros`) | Appareil affiché au démarrage |
+| `RAZER_LITE_SELECT=00b9` (ou `0257`, `macros`, `sauvegarde`) | Page affichée au démarrage |
 | `RAZER_LITE_SCHEMA=1` | Force les schémas vectoriels à la place des photos |
 
 ## Vos données
@@ -167,10 +168,40 @@ Variables d'environnement (les noms `RAZER_LITE_*` sont conservés pour la compa
 | Macros | `%APPDATA%\RazerRust\macros.json` |
 | Calculateur de piles (réglages et temps d'utilisation) | `%APPDATA%\RazerRust\piles.json` |
 | Profils RGB par jeu | `%APPDATA%\RazerRust\rgb_profiles.json` |
+| Raccourcis sur appui long de la souris | `%APPDATA%\RazerRust\mouse_hold.json` |
 | Réglages souhaités de chaque appareil (pour les remettre après une veille) | `%APPDATA%\RazerRust\settings.json` |
 | Fichier de mise à jour téléchargé | `%LOCALAPPDATA%\RazerRust\updates` |
 
-Au tout premier lancement, si `%APPDATA%\RazerRust` n'existe pas encore, le dossier de l'ancien nom (`%APPDATA%\RazerLite`) est repris automatiquement une seule fois. Les réglages matériels (DPI, éclairage, boutons, réactif, Snap Tap) restent dans l'appareil ; Razer-Rust enregistre les profils, les macros, le compteur des piles, les profils RGB par jeu, et les derniers réglages appliqués à chaque appareil dans `settings.json`.
+Au tout premier lancement, si `%APPDATA%\RazerRust` n'existe pas encore, le dossier de l'ancien nom (`%APPDATA%\RazerLite`) est repris automatiquement une seule fois. Les réglages matériels (DPI, éclairage, boutons, réactif, Snap Tap) restent dans l'appareil ; Razer-Rust enregistre les profils, les macros, le compteur des piles, les profils RGB par jeu, et les derniers réglages appliqués à chaque appareil dans `settings.json`. Pour tout emporter sur un autre ordinateur en une seule fois, utilisez la page **Sauvegarde** (voir ci-dessous).
+
+### Exporter / importer ses réglages (page Sauvegarde)
+
+La page **Sauvegarde** (barre latérale, sous « Macros ») rassemble dans **un seul fichier** tout ce que Razer-Rust enregistre sur cet ordinateur, puis sait le réinstaller sur un autre :
+
+- **Exporter mes réglages…** : ouvre la boîte de dialogue Windows « Enregistrer sous » et propose un nom comme `razer-rust-sauvegarde-AAAAMMJJ.json`. La page affiche d'abord ce qui sera exporté (profils par appareil, réglages remis après une veille, calculateur de piles, appui long, profils RGB par jeu, macros). L'export ne modifie rien sur cet ordinateur. S'il n'y a encore rien d'enregistré, il est refusé avec un message.
+- **Transférer le fichier** : copiez-le sur une clé USB, un dossier partagé ou un espace cloud, puis sur l'autre ordinateur ouvrez Razer-Rust, page **Sauvegarde**, et cliquez sur **Importer une sauvegarde…**.
+- **Importer une sauvegarde…** : le fichier choisi est d'abord **entièrement vérifié** (application, format, contenu de chaque catégorie, taille maximale de 4 Mo). S'il est abîmé, modifié ou étranger à Razer-Rust, il est refusé sans rien toucher. S'il est valide, un **aperçu** de son contenu s'affiche et rien n'est remplacé avant votre clic sur **Importer**.
+- **Ce qui est remplacé** : chaque catégorie présente dans la sauvegarde **remplace entièrement** la même catégorie sur cet ordinateur (par exemple, les profils d'un appareil présents dans la sauvegarde remplacent tous ceux de cet appareil) ; ce qui n'est pas dans la sauvegarde n'est pas modifié. Les macros, les profils RGB par jeu, les piles et l'appui long sont rechargés immédiatement ; les profils sont disponibles tout de suite dans la page de chaque appareil.
+- **Aucun réglage matériel n'est envoyé aux appareils au moment de l'import** : les réglages importés (réglages remis après une veille) s'appliqueront au prochain réveil de l'ordinateur ou quand vous appliquerez un profil. Le fichier de sauvegarde est du JSON lisible ; il ne contient que les réglages Razer-Rust, aucun mot de passe ni aucune donnée personnelle.
+
+Le fichier a cette forme :
+
+```json
+{
+  "application": "razer-rust",
+  "type": "sauvegarde",
+  "version": 1,
+  "date": "2026-12-30 20:00 UTC",
+  "fichiers": {
+    "piles.json": { },
+    "rgb_profiles.json": { },
+    "mouse_hold.json": { },
+    "macros.json": { },
+    "settings.json": { },
+    "profiles/00b9.json": { }
+  }
+}
+```
 
 ### Remise automatique après une veille
 
@@ -219,20 +250,21 @@ Le workflow peut aussi être lancé à la main (onglet Actions → Release → R
 
 ```powershell
 cargo build --release     # exécutable dans target\release\razer-rust.exe
-cargo test --release      # tests (moteur réactif, heatmap progressive, Snap Tap multi-touches, lissage de la batterie, calculateur de piles et autonomie calculée, appui long souris, profils RGB par jeu (exécutable ou dossier), dispositions, macros, versions, icône de notification)
+cargo test --release      # tests (moteur réactif, heatmap progressive, Snap Tap multi-touches, lissage de la batterie, calculateur de piles et autonomie calculée, appui long souris, profils RGB par jeu (exécutable ou dossier), dispositions, macros, sauvegarde (export / import), versions, icône de notification)
 ```
 
 - **Rust** édition 2024, [`eframe`/`egui` 0.38](https://github.com/emilk/egui) (rendu `glow`), `windows-sys` (HID, WinHTTP, crochets clavier et souris, boîte de dialogue « Parcourir… »), `serde`/`serde_json`. Pas de framework lourd, pas de WebView, pas de service en arrière-plan. Exécutable release d'environ 7,5 Mo.
 - `src/razer.rs` : protocole HID Razer (feature reports 91 octets, CRC XOR, 3 tentatives).
 - `src/devices.rs` : registre des appareils (Basilisk et Huntsman gérés en détail) et découverte automatique des autres produits Razer.
-- `src/worker.rs` : thread unique qui pilote les appareils (dont le lissage de la batterie, l'alerte batterie faible et le compteur des piles), le réactif (prioritaire : la souris n'est plus interrogée pendant), le Snap Tap, les macros, les profils et les profils RGB par jeu (jeu au premier plan par exécutable ou par dossier, priorité sur le réactif, changement de profil) ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
+- `src/worker.rs` : thread unique qui pilote les appareils (dont le lissage de la batterie, l'alerte batterie faible et le compteur des piles), le réactif (prioritaire : la souris n'est plus interrogée pendant), le Snap Tap, les macros, les profils et les profils RGB par jeu (jeu au premier plan par exécutable ou par dossier, priorité sur le réactif, changement de profil), l'export et l'import des données ; l'interface ne fait qu'envoyer des commandes et recevoir des instantanés.
 - `src/reactive.rs` : crochets bas niveau clavier (`WH_KEYBOARD_LL`) et souris (`WH_MOUSE_LL`) : moteur du réactif (matrice 5 × 15, codes scan physiques, heatmap progressive, couleur aléatoire ou fixe), Snap Tap logiciel (jusqu'à 8 touches, pile des touches tenues, réinjection des touches), lecture des raccourcis de macros, image personnalisée pour les profils RGB et appui long des boutons de la souris (machine à états testée : clic normal rejoué, raccourci déclenché une seule fois) ; le crochet souris n'est installé que si un raccourci d'appui long existe, et les boutons non liés le traversent sans être traités. Le rendu n'est envoyé que lorsque l'image change.
 - `src/piles.rs` : calculateur de piles rechargeables (capacité, autonomie calculée d'après la capacité, temps d'utilisation cumulé, estimation du pourcentage restant).
 - `src/mousehold.rs` : raccourcis sur appui long de la souris (seuil, actions multimédia ou macros, fichier `mouse_hold.json`).
+- `src/backup.rs` : sauvegarde (export / import) de toutes les données dans un seul fichier JSON, validation de chaque catégorie, boîtes de dialogue Windows « Enregistrer sous » et « Ouvrir ».
 - `src/rgbprofiles.rs` : profils RGB par jeu (couleurs par touche, exécutable ou dossier associé, fenêtre au premier plan, fenêtres ouvertes et boîte de dialogue « Parcourir… » sous Windows).
 - `src/macros.rs` : stockage, enregistrement, lecture fidèle (codes scan, délais) et raccourcis F6–F12.
 - `src/layout.rs` : disposition réelle du clavier Windows (langue + touches), pour afficher les bonnes lettres sur le schéma.
-- `src/app.rs` : interface egui, écran de recherche de connexion, photos réelles, schémas vectoriels génériques, cartes de réglages, macros.
+- `src/app.rs` : interface egui, écran de recherche de connexion, photos réelles, schémas vectoriels génériques, cartes de réglages, macros, page Sauvegarde.
 - `src/update.rs` : vérification des Releases GitHub et téléchargement (WinHTTP).
 - `src/tray.rs` : icône près de l'horloge (clic gauche = rouvrir, clic droit = Ouvrir / Quitter, bulle d'information, notifications Windows comme l'alerte batterie faible, recréation si l'explorateur redémarre) et instance unique (relance de l'exécutable = réafficher la fenêtre).
 - `src/profiles.rs` : profils JSON dans `%APPDATA%\RazerRust\profiles`, reprise unique de l'ancien dossier.

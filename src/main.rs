@@ -6,6 +6,7 @@
 //! `razer-rust --probe` : diagnostic en lecture seule dans la console (aucune fenêtre).
 
 mod app;
+mod backup;
 mod desired;
 mod devices;
 mod hid;
@@ -216,7 +217,7 @@ fn selftest() {
                     last_event = Instant::now();
                     println!("  enregistrement de macro : {}", if on { "en cours" } else { "arrêté" });
                 }
-                Ok(Event::SnapKey { .. }) | Ok(Event::UiSync(_)) => {
+                Ok(Event::SnapKey { .. }) | Ok(Event::UiSync(_)) | Ok(Event::DataReloaded) => {
                     last_event = Instant::now();
                 }
                 Err(_) => {

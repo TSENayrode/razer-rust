@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::backup;
 use crate::desired::{self, Desired};
 use crate::devices::{self, by_pid, DeviceDef, DeviceKind};
 use crate::hid::enumerate_hid;
@@ -101,6 +102,12 @@ pub enum Command {
     MacroSetHotkey { name: String, hotkey: u16 },
     /// Applique un profil enregistré à un appareil.
     ApplyProfile { pid: u16, profile: Profile },
+    /// Exporte toutes les données de Razer-Rust (profils, réglages, piles, macros, profils RGB,
+    /// appui long) dans un seul fichier, transférable sur un autre ordinateur.
+    ExportBackup { path: String },
+    /// Importe une sauvegarde choisie dans l'interface : chaque fichier qu'elle contient remplace
+    /// celui de cet ordinateur, puis tout est rechargé (réglages, piles, appui long, macros, RGB).
+    ImportBackup { path: String },
     /// Demande l'état gardé par le worker (réactif, Snap Tap), la liste des macros, la présence et
     /// l'état connu des appareils : renvoyé par `Event::UiSync`, `Macros`, `Presence` et `Snapshot`.
     SyncUi,
@@ -124,6 +131,9 @@ pub enum Event {
     /// Envoyé en réponse à `Command::SyncUi` : une fenêtre rouverte après un passage près de
     /// l'horloge retrouve ainsi exactement l'état de ce qui tourne en arrière-plan.
     UiSync(UiSync),
+    /// Les données de l'ordinateur viennent d'être remplacées par une importation : l'interface
+    /// doit relire les profils, les piles et les profils RGB par jeu.
+    DataReloaded,
 }
 
 /// Ce que l'interface doit connaître de l'état gardé par le worker (voir `Event::UiSync`).
@@ -1346,16 +1356,10 @@ impl Worker {
             }
             Command::MacroSetHotkey { name, hotkey } => self.set_macro_hotkey(&name, hotkey),
             Command::ApplyProfile { pid, profile } => self.apply_profile(pid, profile),
+            Command::ExportBackup { path } => self.export_backup(&path),
+            Command::ImportBackup { path } => self.import_backup(&path),
             Command::SyncUi => {
-                let sync = UiSync {
-                    reactive: self.reactive.as_ref().map(|a| (a.pid, a.restore.0, a.restore.1, a.restore.2)),
-                    tune: self.tune,
-                    snap_on: self.snap_on,
-                    snap_scans: self.snap_scans.clone(),
-                    snap_capture: self.snap_capture,
-                    mouse_hold: self.hold.clone(),
-                };
-                self.emit(Event::UiSync(sync));
+                self.emit_ui_sync();
                 // La liste des macros et l'enregistrement en cours ne dépendent pas non plus d'un appareil.
                 self.emit(Event::Macros(self.macros.clone()));
                 self.emit(Event::MacroRecording(self.recording.is_some()));
@@ -1374,6 +1378,90 @@ impl Worker {
     }
 
     /// Applique toutes les valeurs d'un profil à un appareil, puis relit son état réel.
+    /// Envoie à l'interface l'état gardé par le worker qui ne dépend d'aucun appareil (réactif,
+    /// Snap Tap, appui long de la souris).
+    fn emit_ui_sync(&mut self) {
+        let sync = UiSync {
+            reactive: self.reactive.as_ref().map(|a| (a.pid, a.restore.0, a.restore.1, a.restore.2)),
+            tune: self.tune,
+            snap_on: self.snap_on,
+            snap_scans: self.snap_scans.clone(),
+            snap_capture: self.snap_capture,
+            mouse_hold: self.hold.clone(),
+        };
+        self.emit(Event::UiSync(sync));
+    }
+
+    /// Exporte toutes les données de Razer-Rust dans un seul fichier. Le compteur des piles en
+    /// attente d'écriture est d'abord enregistré pour que la sauvegarde soit tout à fait à jour.
+    fn export_backup(&mut self, path: &str) {
+        if self.piles_dirty {
+            match self.piles.save() {
+                Ok(()) => {
+                    self.piles_dirty = false;
+                    self.last_piles_save = Instant::now();
+                }
+                Err(e) => {
+                    self.toast(false, format!("Export impossible : {e}"));
+                    return;
+                }
+            }
+        }
+        match backup::exporter(std::path::Path::new(path)) {
+            Ok(_) => self.toast(true, format!("Sauvegarde exportée : {}", backup::nom_fichier(path))),
+            Err(e) => self.toast(false, format!("Export impossible : {e}")),
+        }
+    }
+
+    /// Importe une sauvegarde : chaque fichier qu'elle contient remplace celui de cet ordinateur,
+    /// puis tout ce que le worker garde en mémoire est rechargé (réglages, piles, appui long,
+    /// macros, profils RGB). Aucun réglage matériel n'est envoyé aux appareils : les réglages
+    /// importés s'appliquent au prochain réveil ou quand un profil est appliqué.
+    fn import_backup(&mut self, path: &str) {
+        let (_, bundle) = match backup::lire(std::path::Path::new(path)) {
+            Ok(v) => v,
+            Err(e) => {
+                self.toast(false, format!("Import impossible : {e}"));
+                return;
+            }
+        };
+        if let Err(e) = backup::appliquer(&bundle) {
+            self.toast(false, format!("Import impossible : {e}"));
+            return;
+        }
+        // Réglages remis après une veille : relus du fichier importé (aucun envoi à l'appareil).
+        self.desired = desired::load();
+        // Calculateur de piles : nouveau compteur, sans que l'ancien n'écrase le fichier importé.
+        self.piles = PileBook::load();
+        self.piles_dirty = false;
+        self.last_piles_tick = Instant::now();
+        self.last_piles_save = Instant::now();
+        // Appui long de la souris : enregistré et actif tout de suite.
+        let hold = mousehold::load();
+        self.apply_mouse_hold(hold);
+        // Macros : liste et raccourcis F6-F12 rechargés.
+        self.macros = macros::load();
+        reactive::set_macro_hotkeys(macros::hotkey_mask(self.macros.iter()));
+        self.emit(Event::Macros(self.macros.clone()));
+        // Profils RGB par jeu : le profil affiché est retiré (le réactif ou l'effet choisi
+        // reprennent le clavier) puis le jeu au premier plan est réévalué d'après la nouvelle liste.
+        self.rgb = rgbprofiles::load();
+        self.rgb_muted = false;
+        self.withdraw_rgb_profile();
+        self.rgb_target = None;
+        self.last_game = Instant::now();
+        self.check_game_profile();
+        // L'interface relit l'appui long, les piles, les profils et les profils RGB.
+        self.emit_ui_sync();
+        for pid in self.states.keys().copied().collect::<Vec<_>>() {
+            self.push_piles(pid);
+        }
+        self.emit(Event::DataReloaded);
+        self.refresh();
+        self.push_rgb_state();
+        self.toast(true, format!("Importation terminée : {}", backup::nom_fichier(path)));
+    }
+
     fn apply_profile(&mut self, pid: u16, profile: Profile) {
         let Some(def) = by_pid(pid) else { return };
         let mut results: Vec<Result<(), String>> = Vec::new();

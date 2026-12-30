@@ -158,13 +158,21 @@ pub fn load() -> HashMap<u16, Desired> {
     parse(&text)
 }
 
+/// Lit les réglages depuis le texte d'un fichier `settings.json`. None si le texte n'est pas un
+/// fichier de réglages valide (une sauvegarde abîmée est alors refusée au lieu d'être importée vide).
+pub fn depuis_texte(text: &str) -> Option<HashMap<u16, Desired>> {
+    let data = serde_json::from_str::<FileData>(text).ok()?;
+    Some(
+        data.devices
+            .into_iter()
+            .filter_map(|(k, v)| pid_of(&k).map(|pid| (pid, v)))
+            .filter(|(_, v)| !v.is_empty())
+            .collect(),
+    )
+}
+
 fn parse(text: &str) -> HashMap<u16, Desired> {
-    let Ok(data) = serde_json::from_str::<FileData>(text) else { return HashMap::new() };
-    data.devices
-        .into_iter()
-        .filter_map(|(k, v)| pid_of(&k).map(|pid| (pid, v)))
-        .filter(|(_, v)| !v.is_empty())
-        .collect()
+    depuis_texte(text).unwrap_or_default()
 }
 
 fn to_text(devices: &HashMap<u16, Desired>) -> String {
