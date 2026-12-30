@@ -260,7 +260,7 @@ mod hook {
     use crate::mousehold::{HoldAction, MAX_THRESHOLD_MS, MIN_THRESHOLD_MS};
     use crate::macros::HOTKEYS;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
     use std::sync::mpsc::channel;
     use std::sync::Mutex;
     use std::thread;
@@ -296,10 +296,11 @@ mod hook {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED,
-        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-        WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-        WM_XBUTTONUP,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        PM_NOREMOVE, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
     /// Fabrique et injecte un événement clavier (code scan uniquement, comme un vrai clavier).
     pub fn inject(scan: u16, extended: bool, down: bool) {
@@ -402,8 +403,15 @@ mod hook {
         HOLD_SETUP.lock().map(|s| s.threshold_ms).unwrap_or(crate::mousehold::DEFAULT_THRESHOLD_MS as u32)
     }
 
+    /// Bit par bouton surveillé (bit 0 = bouton 3, bit 1 = bouton 4, bit 2 = bouton 5), lisible
+    /// sans verrou par le crochet : un bouton sans raccourci passe directement, sans aucun traitement.
+    static BOUND_MASK: AtomicU32 = AtomicU32::new(0);
+
     fn is_bound(button: u8) -> bool {
-        HOLD_SETUP.lock().map(|s| s.binds.iter().any(|(b, _)| *b == button)).unwrap_or(false)
+        match hold_slot(button) {
+            Some(slot) => (BOUND_MASK.load(Ordering::Relaxed) & (1 << slot)) != 0,
+            None => false,
+        }
     }
 
     fn bound_action(button: u8) -> Option<HoldAction> {
@@ -546,9 +554,13 @@ mod hook {
                     } else {
                         5
                     };
+                    // Bouton sans raccourci d'appui long : Razer-Rust n'a rien à en faire, le clic
+                    // passe tel quel et sans verrou (entrée brute pour le jeu ou l'application).
+                    if !is_bound(button) {
+                        return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
+                    }
                     // Appui retenu : l'application ne le voit pas tant qu'on ne sait pas s'il s'agit
-                    // d'un appui court (rejoué au relâchement) ou long (raccourci), ou si le bouton
-                    // n'est pas lié à un raccourci (il passe alors normalement).
+                    // d'un appui court (rejoué au relâchement) ou long (raccourci).
                     let flow = if down {
                         let (flow, wait) = hold_on_down(button, Instant::now());
                         if let (HoldFlow::Swallow, Some(ms), Some(slot)) = (flow, wait, hold_slot(button)) {
@@ -669,23 +681,61 @@ mod hook {
         unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
     }
 
-    fn hook_thread() {
-        let hook: HHOOK = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(ptr::null()), 0) };
-        // Crochet souris (appui long des boutons) : même thread, même boucle de messages, donc aussi
-        // les minuteurs du seuil. L'un peut fonctionner sans l'autre.
-        let mouse_hook: HHOOK =
-            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), GetModuleHandleW(ptr::null()), 0) };
-        if hook.is_null() && mouse_hook.is_null() {
-            return;
+    /// Message (au thread du crochet) demandant d'installer ou de retirer le crochet souris.
+    const WM_APP_MOUSE_HOOK: u32 = WM_APP + 0x51;
+    /// Thread ID du thread du crochet ; 0 tant qu'il n'a pas créé sa file de messages.
+    static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+    /// Vrai quand au moins un bouton a un raccourci d'appui long (le crochet souris est alors utile).
+    static MOUSE_WANTED: AtomicBool = AtomicBool::new(false);
+
+    /// Demande l'installation ou le retrait du crochet souris. Sans raccourci d'appui long, le
+    /// crochet souris n'est pas installé du tout : la souris ne passe pas par Razer-Rust.
+    fn request_mouse_hook(want: bool) {
+        // Ordre voulu : on publie la demande *puis* on lit le thread ID ; le thread publie son ID
+        // *puis* lit la demande. L'un des deux voit donc forcément le changement de l'autre.
+        MOUSE_WANTED.store(want, Ordering::SeqCst);
+        let tid = HOOK_TID.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe { PostThreadMessageW(tid, WM_APP_MOUSE_HOOK, usize::from(want), 0) };
         }
-        HOOK_OK.store(!hook.is_null(), Ordering::SeqCst);
+    }
+
+    /// Installe ou retire le crochet souris (toujours sur le thread du crochet).
+    fn apply_mouse_hook(want: bool, mouse_hook: &mut HHOOK) {
+        if want && mouse_hook.is_null() {
+            *mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), GetModuleHandleW(ptr::null()), 0) };
+        } else if !want && !mouse_hook.is_null() {
+            unsafe { UnhookWindowsHookEx(*mouse_hook) };
+            *mouse_hook = ptr::null_mut();
+        }
         MOUSE_HOOK_OK.store(!mouse_hook.is_null(), Ordering::SeqCst);
+    }
+
+    fn hook_thread() {
+        // File de messages créée avant de publier le thread ID : quand `request_mouse_hook` voit le
+        // thread, `PostThreadMessageW` ne peut plus échouer.
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        unsafe { PeekMessageW(&mut msg, ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE) };
+        HOOK_TID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+        let hook: HHOOK = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(ptr::null()), 0) };
+        HOOK_OK.store(!hook.is_null(), Ordering::SeqCst);
+        // Crochet souris (appui long des boutons) : même thread, même boucle de messages, donc aussi
+        // les minuteurs du seuil. Il n'est installé que si des raccourcis d'appui long existent.
+        let mut mouse_hook: HHOOK = ptr::null_mut();
+        apply_mouse_hook(MOUSE_WANTED.load(Ordering::SeqCst), &mut mouse_hook);
         // Boucle de messages : Windows exige qu'elle tourne pour appeler les crochets. DispatchMessageW
         // est indispensable pour les minuteurs de l'appui long : sans lui, le rappel d'un minuteur
         // (WM_TIMER avec fonction de rappel) n'est jamais invoqué.
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
-            unsafe { DispatchMessageW(&msg) };
+        loop {
+            let r = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+            if r <= 0 {
+                break;
+            }
+            if msg.hwnd.is_null() && msg.message == WM_APP_MOUSE_HOOK {
+                apply_mouse_hook(msg.wParam != 0, &mut mouse_hook);
+            } else {
+                unsafe { DispatchMessageW(&msg) };
+            }
         }
         if !mouse_hook.is_null() {
             unsafe { UnhookWindowsHookEx(mouse_hook) };
@@ -693,6 +743,8 @@ mod hook {
         if !hook.is_null() {
             unsafe { UnhookWindowsHookEx(hook) };
         }
+        HOOK_TID.store(0, Ordering::SeqCst);
+        MOUSE_HOOK_OK.store(false, Ordering::SeqCst);
     }
 
     pub fn start() {
@@ -745,13 +797,24 @@ mod hook {
     /// Applique les raccourcis d'appui long : seuil (ms) et liste (bouton, raccourci).
     /// Tout appui en cours est oublié : il ne déclenchera rien et son relâchement passera tel quel.
     pub fn set_mouse_hold(threshold_ms: u16, binds: &[(u8, HoldAction)]) {
+        let clean: Vec<(u8, HoldAction)> = binds.iter().filter(|(b, _)| hold_slot(*b).is_some()).cloned().collect();
+        let mut mask: u32 = 0;
+        for (b, _) in &clean {
+            if let Some(slot) = hold_slot(*b) {
+                mask |= 1 << slot;
+            }
+        }
+        BOUND_MASK.store(mask, Ordering::SeqCst);
         if let Ok(mut setup) = HOLD_SETUP.lock() {
             setup.threshold_ms = threshold_ms.clamp(MIN_THRESHOLD_MS, MAX_THRESHOLD_MS) as u32;
-            setup.binds = binds.iter().filter(|(b, _)| hold_slot(*b).is_some()).cloned().collect();
+            setup.binds = clean;
         }
         if let Ok(mut slots) = HOLD_SLOTS.lock() {
             *slots = [NO_SLOT; 3];
         }
+        // Le crochet souris n'est installé que lorsqu'au moins un bouton a un raccourci ; sinon il
+        // est retiré et la souris repasse entièrement en direct, sans Razer-Rust.
+        request_mouse_hook(mask != 0);
     }
 
     #[cfg(test)]
@@ -928,7 +991,8 @@ pub fn take_hold_receiver() -> Option<Receiver<(u8, HoldAction)>> {
     HOLD_RX.lock().ok().and_then(|mut slot| slot.take())
 }
 
-/// Vrai si le crochet souris a pu être installé.
+/// Vrai si le crochet souris est actuellement installé (uniquement quand un bouton a un
+/// raccourci d'appui long ; sans raccourci, la souris ne passe pas par Razer-Rust).
 pub fn mouse_hook_installed() -> bool {
     #[cfg(windows)]
     {
@@ -1010,6 +1074,9 @@ pub struct Reactive {
     last_tick: Option<Instant>,
     /// Vrai une fois l'effet « image personnalisée » envoyé au clavier.
     pub custom_sent: bool,
+    /// Vrai quand la prochaine image doit être renvoyée au clavier même si elle n'a pas changé
+    /// (le clavier a été occupé entre-temps par un profil RGB de jeu, par exemple).
+    force: bool,
 }
 
 impl Reactive {
@@ -1025,7 +1092,14 @@ impl Reactive {
             last: [[(0, 0, 0); COLS]; ROWS],
             last_tick: None,
             custom_sent: false,
+            force: false,
         }
+    }
+
+    /// Demande que la prochaine image soit renvoyée au clavier même si elle est identique à la
+    /// précédente (après un affichage qui a occupé le clavier à la place du réactif).
+    pub fn invalidate(&mut self) {
+        self.force = true;
     }
 
     fn next_unit(&mut self) -> f32 {
@@ -1142,9 +1216,10 @@ impl Reactive {
                 }
             }
         }
-        if !changed {
+        if !changed && !self.force {
             return None;
         }
+        self.force = false;
         self.last = frame;
         Some(frame)
     }
@@ -1363,5 +1438,30 @@ mod tests {
         assert_eq!(s.on_key(1, false), SnapAction::PressOther(2));
         assert_eq!(s.on_key(2, false), SnapAction::Pass);
         assert_eq!(s, SnapState::default());
+    }
+
+    #[test]
+    fn image_forcee_apres_un_profil_de_jeu() {
+        // Le réactif n'écrit rien quand un profil de jeu occupe le clavier ; à la reprise, la
+        // première image (même identique à la dernière envoyée) doit être renvoyée au clavier.
+        let tune = ReactiveTune::default();
+        let t0 = Instant::now();
+        let mut r = Reactive::new();
+        r.on_key(key(0x1E, false, true), tune);
+        assert!(r.tick(t0 + Duration::from_millis(40), tune).is_some());
+        r.on_key(key(0x1E, false, false), tune);
+        let mut t = t0;
+        for _ in 0..30 {
+            t += Duration::from_millis(100);
+            let _ = r.tick(t, tune);
+        }
+        // Tout est éteint : plus rien à envoyer tant que rien ne change.
+        assert!(r.tick(t + Duration::from_millis(100), tune).is_none());
+        // Le clavier est rendu au réactif : l'image suivante part même sans changement.
+        r.invalidate();
+        let forced = r.tick(t + Duration::from_millis(200), tune).expect("image forcée");
+        assert_eq!(forced, [[(0, 0, 0); COLS]; ROWS]);
+        // Une seule fois : l'image suivante, inchangée, n'est plus renvoyée.
+        assert!(r.tick(t + Duration::from_millis(300), tune).is_none());
     }
 }

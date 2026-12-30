@@ -350,6 +350,8 @@ struct RgbEdit {
     original: Option<String>,
     name: String,
     exe: String,
+    /// Dossier du jeu (facultatif) : détection par dossier, plus fiable avec les lanceurs.
+    dir: String,
     keys: Vec<KeyColor>,
     /// Couleur appliquée au clic sur une touche (pinceau).
     color: [u8; 3],
@@ -365,6 +367,7 @@ impl RgbEdit {
             original: Some(p.name.clone()),
             name: p.name.clone(),
             exe: p.exe.clone(),
+            dir: p.dir.clone(),
             keys: p.keys.clone(),
             color: [0x44, 0xD6, 0x2C],
             eraser: false,
@@ -377,6 +380,7 @@ impl RgbEdit {
             original: None,
             name: String::new(),
             exe: String::new(),
+            dir: String::new(),
             keys: Vec::new(),
             color: [0x44, 0xD6, 0x2C],
             eraser: false,
@@ -3759,10 +3763,12 @@ impl App {
                             let is_confirm = confirming.as_deref() == Some(p.name.as_str());
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&p.name).size(13.0).color(TEXT).strong());
-                                let sub = if p.exe.trim().is_empty() {
-                                    "à la main".to_string()
-                                } else {
+                                let sub = if !p.exe.trim().is_empty() {
                                     p.exe.clone()
+                                } else if !p.dir.trim().is_empty() {
+                                    format!("dossier {}", p.dir)
+                                } else {
+                                    "à la main".to_string()
                                 };
                                 ui.label(RichText::new(format!("· {sub} · {} touche(s) colorée(s)", p.keys.len())).size(11.5).color(MUTED));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3851,6 +3857,38 @@ impl App {
                         .size(11.0)
                         .color(MUTED),
                 );
+                ui.add_space(4.0);
+                // Dossier du jeu : « Parcourir… » ouvre la boîte de dialogue Windows pour désigner
+                // l'exécutable du jeu ; son dossier et son nom remplissent les deux champs.
+                ui.horizontal(|ui| {
+                    ui.add_sized([132.0, 24.0], egui::Label::new(RichText::new("Dossier du jeu").size(12.5).color(TEXT_SOFT)));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut e.dir)
+                            .hint_text("Facultatif — ex. C:\\Riot Games\\VALORANT\\live")
+                            .desired_width(280.0)
+                            .char_limit(200),
+                    );
+                    if action_button(ui, "Parcourir…", false) {
+                        if let Some(path) = rgbprofiles::pick_game_exe() {
+                            let clean = rgbprofiles::clean_dir(&path);
+                            match clean.rfind('\\') {
+                                Some(i) => {
+                                    e.dir = rgbprofiles::clean_dir(&clean[..i]);
+                                    let file = clean[i + 1..].trim().to_string();
+                                    if !file.is_empty() {
+                                        e.exe = file;
+                                    }
+                                }
+                                None => e.dir = clean,
+                            }
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Avec un dossier, le profil s'affiche dès qu'un programme lancé depuis ce dossier (ou un sous-dossier) est au premier plan : plus fiable pour les jeux qui passent par un lanceur. « Parcourir… » désigne l'exécutable du jeu et remplit les deux champs.")
+                        .size(11.0)
+                        .color(MUTED),
+                );
                 if let Some(wins) = window_pick.clone() {
                     ui.add_space(6.0);
                     Frame::new()
@@ -3868,11 +3906,14 @@ impl App {
                                 .show(ui, |ui| {
                                     if window_row(ui, "Aucun (à la main)", "pas de jeu associé") {
                                         e.exe.clear();
+                                        e.dir.clear();
                                         window_pick = None;
                                     }
                                     for (title, exe) in &wins {
                                         if window_row(ui, title, exe) {
                                             e.exe = exe.clone();
+                                            // Fenêtre choisie dans la liste : association par nom d'exécutable.
+                                            e.dir.clear();
                                             window_pick = None;
                                         }
                                     }
@@ -4073,7 +4114,8 @@ impl App {
             if let Some(e) = edit.take() {
                 let raw = e.exe.trim().trim_matches('"');
                 let exe = raw.rsplit(['\\', '/']).next().unwrap_or(raw).trim().to_string();
-                let p = RgbProfile { name: e.name.clone(), exe, keys: e.keys };
+                let dir = rgbprofiles::clean_dir(&e.dir);
+                let p = RgbProfile { name: e.name.clone(), exe, dir, keys: e.keys };
                 let mut list = self.rgb_profiles.clone();
                 match e.original.as_ref().and_then(|o| list.iter().position(|q| &q.name == o)) {
                     Some(i) => list[i] = p,

@@ -35,6 +35,12 @@ pub struct RgbProfile {
     /// appliqué seulement à la main.
     #[serde(default)]
     pub exe: String,
+    /// Dossier du jeu (facultatif, par exemple `C:\Riot Games\VALORANT\live`), renseigné en
+    /// choisissant l'exécutable du jeu (« Parcourir… »). Le profil s'affiche dès qu'un programme
+    /// lancé depuis ce dossier (ou un de ses sous-dossiers) est au premier plan : la détection
+    /// résiste aux lanceurs et aux vrais noms d'exécutables différents du nom du jeu.
+    #[serde(default)]
+    pub dir: String,
     /// Couleurs par touche (codes scan non étendus).
     #[serde(default)]
     pub keys: Vec<KeyColor>,
@@ -42,7 +48,7 @@ pub struct RgbProfile {
 
 impl RgbProfile {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), exe: String::new(), keys: Vec::new() }
+        Self { name: name.to_string(), exe: String::new(), dir: String::new(), keys: Vec::new() }
     }
 
     pub fn color_of(&self, scan: u16) -> Option<[u8; 3]> {
@@ -74,6 +80,45 @@ impl RgbProfile {
         let want = exe_key(&self.exe);
         !want.is_empty() && want == exe_key(exe)
     }
+
+    /// Vrai si le programme au premier plan (nom `exe`, chemin complet `path`) correspond à ce
+    /// profil : lancé depuis le dossier du jeu (`dir`), ou à défaut exécutable associé (`exe`).
+    pub fn matches(&self, exe: &str, path: &str) -> bool {
+        self.matches_dir(path) || self.matches_exe(exe)
+    }
+
+    /// Vrai si le chemin complet donné se trouve dans le dossier du jeu (ou un sous-dossier).
+    pub fn matches_dir(&self, path: &str) -> bool {
+        let dir = dir_prefix(&self.dir);
+        if dir.is_empty() {
+            return false;
+        }
+        let p = path.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+        !p.is_empty() && p.starts_with(&dir)
+    }
+}
+
+/// Dossier normalisé pour la comparaison : minuscules, séparateurs `\`, terminé par `\`.
+fn dir_prefix(s: &str) -> String {
+    let mut t = s.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    while t.ends_with('\\') {
+        t.pop();
+    }
+    if t.is_empty() {
+        return t;
+    }
+    t.push('\\');
+    t
+}
+
+/// Dossier nettoyé pour l'affichage et l'enregistrement (sans guillemets ni `\` final inutile).
+pub fn clean_dir(s: &str) -> String {
+    let t = s.trim().trim_matches('"').replace('/', "\\");
+    let mut t = t.trim_end_matches('\\').to_string();
+    if t.len() == 2 && t.ends_with(':') {
+        t.push('\\'); // racine d'un lecteur : « C:\ »
+    }
+    t
 }
 
 /// Nom d'exécutable normalisé pour la comparaison : minuscules, sans chemin, sans « .exe ».
@@ -134,29 +179,32 @@ pub fn save(file: &RgbFile) -> Result<(), String> {
     fs::write(path(), text).map_err(|e| format!("Écriture impossible : {e}"))
 }
 
-/// Nom (minuscules, sans chemin) de l'exécutable de la fenêtre au premier plan ; vide si inconnu.
+/// Programme au premier plan : nom de l'exécutable (minuscules, sans chemin) et chemin complet
+/// (tel quel). Les deux sont vides si le programme est inconnu.
 #[cfg(windows)]
-pub fn foreground_exe() -> String {
+pub fn foreground_process() -> (String, String) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
-            return String::new();
+            return (String::new(), String::new());
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        exe_of_pid(pid)
+        let path = path_of_pid(pid);
+        let exe = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_ascii_lowercase();
+        (exe, path)
     }
 }
 
 #[cfg(not(windows))]
-pub fn foreground_exe() -> String {
-    String::new()
+pub fn foreground_process() -> (String, String) {
+    (String::new(), String::new())
 }
 
-/// Nom (minuscules, sans chemin) de l'exécutable d'un processus, ou chaîne vide si inaccessible.
+/// Chemin complet de l'exécutable d'un processus, ou chaîne vide si inaccessible.
 #[cfg(windows)]
-fn exe_of_pid(pid: u32) -> String {
+fn path_of_pid(pid: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
     if pid == 0 {
@@ -174,10 +222,59 @@ fn exe_of_pid(pid: u32) -> String {
         if ok == 0 || len == 0 {
             return String::new();
         }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        let t = path.rsplit(['\\', '/']).next().unwrap_or(&path);
-        t.to_ascii_lowercase()
+        String::from_utf16_lossy(&buf[..len as usize])
     }
+}
+
+/// Nom (minuscules, sans chemin) de l'exécutable d'un processus, ou chaîne vide si inaccessible.
+#[cfg(windows)]
+fn exe_of_pid(pid: u32) -> String {
+    let path = path_of_pid(pid);
+    path.rsplit(['\\', '/']).next().unwrap_or(&path).to_ascii_lowercase()
+}
+
+/// Ouvre la boîte de dialogue Windows « Ouvrir » pour choisir l'exécutable d'un jeu.
+/// Renvoie le chemin complet choisi, ou None si l'utilisateur annule.
+#[cfg(windows)]
+pub fn pick_game_exe() -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_NODEREFERENCELINKS,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    // Filtre doublement terminé par zéro : « Programmes (*.exe) » puis « Tous les fichiers ».
+    let filter: Vec<u16> = "Programmes (*.exe)\0*.exe\0Tous les fichiers (*.*)\0*.*\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "Choisir l'exécutable du jeu\0".encode_utf16().collect();
+    let mut buf = vec![0u16; 4096];
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = std::ptr::null_mut();
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT
+            | OFN_NODEREFERENCELINKS;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return None;
+        }
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    if path.trim().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_game_exe() -> Option<String> {
+    None
 }
 
 /// Fenêtres visibles ayant un titre, avec le nom de leur exécutable : (titre, exécutable).
@@ -237,7 +334,7 @@ mod tests {
         assert_eq!(exe_key("  \"C:\\Riot Games\\VALORANT\\live\\VALORANT-Win64-Shipping.EXE\" "), "valorant-win64-shipping");
         assert_eq!(exe_key("cs2"), "cs2");
         assert_eq!(exe_key("   "), "");
-        let p = RgbProfile { name: "Valorant".into(), exe: "VALORANT-Win64-Shipping.exe".into(), keys: vec![] };
+        let p = RgbProfile { name: "Valorant".into(), exe: "VALORANT-Win64-Shipping.exe".into(), dir: String::new(), keys: vec![] };
         assert!(p.matches_exe("VALORANT-Win64-Shipping.exe"));
         assert!(p.matches_exe("C:\\Jeux\\VALORANT-Win64-Shipping.exe"));
         assert!(!p.matches_exe("cs2.exe"));
@@ -255,5 +352,37 @@ mod tests {
         p.remove_key(0x1E);
         assert_eq!(p.color_of(0x1E), None);
         assert_eq!(p.color_of(0x20), Some([0, 255, 0]));
+    }
+
+    #[test]
+    fn correspondance_par_dossier() {
+        // Dossier choisi avec « Parcourir… » : le jeu est reconnu même si son exécutable réel porte
+        // un autre nom, tant qu'il tourne depuis ce dossier ou un sous-dossier.
+        let mut p = RgbProfile::new("Valorant");
+        p.dir = clean_dir("  \"C:/Riot Games/VALORANT/live/\" ");
+        p.exe = "Riot Client.exe".into();
+        assert_eq!(p.dir, "C:\\Riot Games\\VALORANT\\live");
+        assert!(p.matches("valorant-win64-shipping.exe", "C:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe"));
+        assert!(p.matches("riot client.exe", "c:\\riot games\\valorant\\live\\riot client.exe"));
+        // Un dossier qui commence pareil mais n'est pas le bon ne correspond pas.
+        assert!(!p.matches_dir("C:\\Riot Games\\VALORANT\\live2\\jeu.exe"));
+        assert!(!p.matches_dir("D:\\Autre\\jeu.exe"));
+        assert!(!p.matches_dir(""));
+        // Hors dossier : l'exécutable associé reste accepté ; un autre programme ne correspond pas.
+        assert!(p.matches("Riot Client.exe", "C:\\Program Files\\Riot Games\\Riot Client.exe"));
+        assert!(!p.matches("cs2.exe", "C:\\Jeux\\CS2\\cs2.exe"));
+        // Dossier seul, sans exécutable : tout programme du dossier correspond, rien d'autre.
+        let q = RgbProfile { name: "Dossier".into(), exe: String::new(), dir: "C:\\Jeux\\MonJeu".into(), keys: vec![] };
+        assert!(q.matches("nimporte.exe", "C:\\Jeux\\MonJeu\\bin\\nimporte.exe"));
+        assert!(!q.matches("nimporte.exe", "C:\\Jeux\\MonJeu2\\bin\\nimporte.exe"));
+        assert!(!q.matches("nimporte.exe", ""));
+        // Nettoyage des dossiers : racine d'un lecteur conservée, séparateurs unifiés.
+        assert_eq!(clean_dir("D:/Jeux/MonJeu///"), "D:\\Jeux\\MonJeu");
+        assert_eq!(clean_dir("E:\\"), "E:\\");
+        assert_eq!(clean_dir("   "), "");
+        // Un profil sans dossier ni exécutable ne correspond à rien.
+        let v = RgbProfile::new("Vide");
+        assert!(!v.matches("", ""));
+        assert!(!v.matches("cs2.exe", "C:\\Jeux\\cs2.exe"));
     }
 }

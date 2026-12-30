@@ -546,10 +546,14 @@ impl Worker {
 
     /// Profils RGB par jeu : regarde quel programme est au premier plan et affiche le profil
     /// associé sur le clavier, ou remet l'effet choisi quand on quitte le jeu.
+    ///
+    /// Le profil du jeu passe avant le réactif logiciel : tant qu'il est affiché (`rgb_shown`),
+    /// `tick_reactive` n'écrit rien sur le clavier. Le réactif reste activé, continue de suivre les
+    /// appuis et reprend l'éclairage dès qu'on quitte le jeu.
     fn check_game_profile(&mut self) {
-        let exe = rgbprofiles::foreground_exe();
+        let (exe, path) = rgbprofiles::foreground_process();
         let target = if self.rgb.auto {
-            self.rgb.profiles.iter().find(|p| p.matches_exe(&exe)).cloned()
+            self.rgb.profiles.iter().find(|p| p.matches(&exe, &path)).cloned()
         } else {
             None
         };
@@ -559,12 +563,9 @@ impl Worker {
             self.rgb_target = target_name;
             self.rgb_muted = false;
         }
-        // Pendant le mode réactif, c'est lui qui éclaire le clavier : le profil attendra la fin.
-        if self.reactive.is_some() {
-            return;
-        }
         let pid = devices::HUNTSMAN.pid;
         if let Some(p) = target {
+            // Un effet d'éclairage choisi à la main pendant ce jeu est respecté jusqu'au jeu suivant.
             if self.rgb_muted {
                 return;
             }
@@ -582,8 +583,17 @@ impl Worker {
             return; // profil appliqué volontairement à la main : on le laisse affiché
         }
         if self.rgb_shown.take().is_some() {
-            // On quitte le jeu : l'effet d'éclairage choisi revient sur le clavier.
-            self.restore_effect(pid);
+            if self.reactive.is_some() {
+                // On quitte le jeu alors que le réactif logiciel est actif : il reprend l'éclairage
+                // du clavier (sans repasser par l'effet firmware), avec une image complète tout de suite.
+                if let Some(active) = self.reactive.as_mut() {
+                    active.session.invalidate();
+                    active.last_tick = Instant::now();
+                }
+            } else {
+                // On quitte le jeu : l'effet d'éclairage choisi revient sur le clavier.
+                self.restore_effect(pid);
+            }
         }
     }
 
@@ -740,6 +750,9 @@ impl Worker {
                 if !on {
                     if self.reactive.is_some() {
                         self.stop_reactive(true);
+                        // Un profil de jeu était peut-être affiché sous le réactif : il reprend le
+                        // clavier tout de suite (sinon l'effet d'éclairage choisi revient).
+                        self.check_game_profile();
                         self.toast(true, "Mode réactif logiciel désactivé : effet précédent restauré".to_string());
                     }
                     return;
@@ -755,10 +768,14 @@ impl Worker {
                 }
                 // Les appuis qui précèdent l'activation ne comptent pas.
                 self.flush_hook();
-                // Le mode réactif remplace l'éclairage du clavier (et donc un éventuel profil RGB de
-                // jeu) ; le profil sera remis automatiquement à la fin du mode réactif.
-                self.rgb_shown = None;
-                self.rgb_manual = false;
+                // Un profil RGB de jeu au premier plan garde le clavier : le réactif s'active quand
+                // même, reste en veille et prendra le relais dès qu'on quittera le jeu. Un profil
+                // appliqué à la main (sans jeu au premier plan) cède la place au réactif demandé.
+                self.check_game_profile();
+                if self.rgb_target.is_none() || self.rgb_muted {
+                    self.rgb_shown = None;
+                    self.rgb_manual = false;
+                }
                 match self.device(pid) {
                     Ok(_) => {
                         self.reactive = Some(ActiveReactive {
@@ -767,7 +784,12 @@ impl Worker {
                             restore: (restore, rgb, speed),
                             last_tick: Instant::now(),
                         });
-                        self.toast(true, "Mode réactif logiciel activé : tapez sur le clavier".to_string());
+                        let text = if self.rgb_shown.is_some() {
+                            "Mode réactif logiciel activé : le profil du jeu reste affiché tant que vous êtes dans le jeu".to_string()
+                        } else {
+                            "Mode réactif logiciel activé : tapez sur le clavier".to_string()
+                        };
+                        self.toast(true, text);
                         self.finish_reactive(pid);
                     }
                     Err(e) => self.toast(false, format!("Échec : {e}")),
@@ -836,13 +858,15 @@ impl Worker {
                     return;
                 }
                 let has_bindings = cfg.has_bindings();
-                if has_bindings && !self.wait_mouse_hook() {
-                    self.toast(false, "Le crochet souris n'a pas pu être installé : l'appui long ne peut pas fonctionner".to_string());
-                    return;
-                }
                 match mousehold::save(&cfg) {
                     Ok(()) => {
+                        // Le crochet souris est installé (ou retiré) par ce réglage lui-même : sans
+                        // aucun raccourci, il n'y a pas de crochet et la souris passe en direct.
                         self.apply_mouse_hold(cfg);
+                        if has_bindings && !self.wait_mouse_hook() {
+                            self.toast(false, "Le crochet souris n'a pas pu être installé : l'appui long ne peut pas fonctionner".to_string());
+                            return;
+                        }
                         // Toast seulement quand un raccourci change : pendant le glissé du seuil, la
                         // valeur s'affiche déjà dans le champ et un toast à chaque pas serait du bruit.
                         if bindings_changed {
@@ -868,8 +892,12 @@ impl Worker {
                     Ok(()) => self.toast(true, "Profils RGB enregistrés".to_string()),
                     Err(e) => self.toast(false, format!("Profils RGB non enregistrés : {e}")),
                 }
-                // Le jeu au premier plan est recontrôlé tout de suite.
+                // Le jeu au premier plan est recontrôlé tout de suite ; un profil affiché est
+                // réappliqué pour que des couleurs ou un dossier de jeu modifiés soient pris en compte.
                 self.rgb_muted = false;
+                if self.rgb_shown.is_some() && !self.rgb_manual {
+                    self.rgb_shown = None;
+                }
                 self.last_game = Instant::now();
                 self.check_game_profile();
             }
@@ -1030,12 +1058,18 @@ impl Worker {
         }
     }
 
-    /// Quitte le mode réactif logiciel ; restore remet l'effet firmware mémorisé dans le clavier.
+    /// Quitte le mode réactif logiciel ; restore remet l'effet firmware mémorisé dans le clavier,
+    /// sauf si un profil RGB de jeu occupait le clavier : c'est alors le profil qui prime, et il
+    /// est réaffiché par `check_game_profile` (l'effet d'avant le réactif n'est pas remis par-dessus).
     fn stop_reactive(&mut self, restore: bool) {
         let Some(active) = self.reactive.take() else { return };
         let pid = active.pid;
         if restore && active.session.custom_sent {
-            if let Some(def) = by_pid(pid) {
+            if self.rgb_shown.is_some() {
+                // On oublie le profil affiché pour que `check_game_profile` le réapplique s'il
+                // correspond encore au jeu au premier plan.
+                self.rgb_shown = None;
+            } else if let Some(def) = by_pid(pid) {
                 let (effect, rgb, speed) = active.restore;
                 if let Ok(dev) = self.device(pid) {
                     let _ = dev.set_effect(def.led, effect, rgb, speed);
@@ -1058,7 +1092,16 @@ impl Worker {
     fn tick_reactive(&mut self) {
         let tune = self.tune;
         let Some(active) = self.reactive.as_mut() else { return };
-        let Some(frame) = active.session.tick(Instant::now(), tune) else { return };
+        let now = Instant::now();
+        // Un profil RGB affiché sur le clavier (jeu au premier plan ou profil appliqué à la main)
+        // passe avant le réactif : la session continue de suivre les appuis, mais n'écrit rien et
+        // redemandera une image complète dès que le clavier lui sera rendu.
+        if self.rgb_shown.is_some() {
+            active.session.invalidate();
+            active.last_tick = now;
+            return;
+        }
+        let Some(frame) = active.session.tick(now, tune) else { return };
         let pid = active.pid;
         let need_custom = !active.session.custom_sent;
         let Some(def) = by_pid(pid) else { return };
@@ -1202,7 +1245,7 @@ impl Worker {
         self.hold = cfg;
     }
 
-    /// S'assure que le crochet souris est installé (il l'est dès le démarrage du worker).
+    /// Attend que le crochet souris demandé par `apply_mouse_hold` soit bien installé.
     fn wait_mouse_hook(&mut self) -> bool {
         reactive::start_hook();
         if self.hold_rx.is_none() {
@@ -1517,7 +1560,10 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                     Err(RecvTimeoutError::Disconnected) => {
                         // L'interface se ferme : on arrête l'enregistrement et on remet l'effet firmware du clavier.
                         reactive::set_recording(false);
-                        worker.stop_reactive(true);
+                        worker.stop_reactive(false);
+                        // On quitte pour de bon : l'effet d'éclairage choisi revient sur le clavier,
+                        // qu'un réactif ou un profil de jeu l'aient remplacé.
+                        worker.restore_effect(devices::HUNTSMAN.pid);
                         quit = true;
                     }
                 }

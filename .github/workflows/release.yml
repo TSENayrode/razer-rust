@@ -13,7 +13,7 @@ on:
       version:
         description: "Version à publier (ex. 0.5.1)"
         required: true
-        default: "0.7.2"
+        default: "0.7.3"
 
 permissions:
   contents: write
@@ -107,6 +107,11 @@ jobs:
             ## Razer-Rust v${{ steps.ver.outputs.version }}
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
+
+            ### Nouveautés de la v0.7.3
+            - **Profil RGB de jeu prioritaire sur le réactif logiciel** : quand un jeu associé à un profil est au premier plan, c'est le profil du jeu qui éclaire le clavier, même si le réactif logiciel est activé. Le réactif reste activé, continue de suivre les appuis et reprend l'éclairage tout seul dès que vous quittez le jeu, sans avoir à le réactiver. Un profil appliqué à la main (sans jeu au premier plan) cède toujours la place au réactif quand vous l'activez.
+            - **Dossier du jeu (« Parcourir… »)** : dans la fiche d'un profil RGB par jeu, un champ « Dossier du jeu » et son bouton « Parcourir… » permettent de désigner directement l'exécutable du jeu ; son dossier et son nom remplissent les deux champs. Le profil s'affiche dès qu'un programme lancé depuis ce dossier (ou un sous-dossier) est au premier plan : la détection reste fiable avec les jeux qui passent par un lanceur. L'association par nom d'exécutable continue de fonctionner.
+            - **Souris en direct sans raccourci d'appui long** : le crochet souris n'est plus installé que si au moins un bouton (3, 4 ou 5) est lié à un raccourci d'appui long ; sans raccourci, la souris n'est plus observée du tout par Razer-Rust. Même avec des raccourcis, seuls les boutons liés sont traités : clics gauche et droit, molette et boutons non liés passent directement, sans être retenus ni ralentis.
 
             ### Nouveautés de la v0.7.2
             - **Correctif — appareils introuvables après un passage près de l'horloge** : quand Razer-Rust était réduit à l'icône puis rouvert, la fenêtre recréée restait bloquée sur « Recherche de connexion » (ou sur des appareils « Non détecté ») alors que la souris et le clavier étaient bien branchés. Ils réapparaissent maintenant tout de suite à la réouverture, avec leurs réglages (batterie, DPI, éclairage…).
