@@ -141,14 +141,22 @@ pub fn valid_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-/// Profils enregistrés et réglage du changement automatique.
+/// Profils enregistrés, interrupteur général et réglage du changement automatique.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RgbFile {
+    /// Interrupteur général des profils de jeu : décoché, aucun profil n'est affiché sur le
+    /// clavier (ni automatiquement, ni à la main) et le réactif ou l'effet choisi reprennent la main.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     /// Changer automatiquement de profil quand le jeu associé est au premier plan.
     #[serde(default = "default_auto")]
     pub auto: bool,
     #[serde(default)]
     pub profiles: Vec<RgbProfile>,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 fn default_auto() -> bool {
@@ -157,7 +165,7 @@ fn default_auto() -> bool {
 
 impl Default for RgbFile {
     fn default() -> Self {
-        Self { auto: true, profiles: Vec::new() }
+        Self { enabled: true, auto: true, profiles: Vec::new() }
     }
 }
 
@@ -384,5 +392,32 @@ mod tests {
         let v = RgbProfile::new("Vide");
         assert!(!v.matches("", ""));
         assert!(!v.matches("cs2.exe", "C:\\Jeux\\cs2.exe"));
+    }
+
+    #[test]
+    fn interrupteur_general_par_defaut() {
+        // Ancien fichier sans « enabled » : les profils de jeu restent actifs, comme avant.
+        let ancien = r#"{"auto":false,"profiles":[]}"#;
+        let f: RgbFile = serde_json::from_str(ancien).unwrap();
+        assert!(f.enabled);
+        assert!(!f.auto);
+        assert!(f.profiles.is_empty());
+        // Interrupteur décoché : enregistré, relu, et le reste (auto, profils) est conservé.
+        let mut g = RgbFile::default();
+        g.enabled = false;
+        g.profiles.push(RgbProfile::new("Essai"));
+        let texte = serde_json::to_string(&g).unwrap();
+        let relu: RgbFile = serde_json::from_str(&texte).unwrap();
+        assert!(!relu.enabled);
+        assert!(relu.auto);
+        assert_eq!(relu.profiles.len(), 1);
+        assert_eq!(relu.profiles[0].name, "Essai");
+        // Un fichier ne contenant que l'interrupteur garde le changement automatique actif.
+        let seul: RgbFile = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(!seul.enabled);
+        assert!(seul.auto);
+        assert!(seul.profiles.is_empty());
+        // Le fichier par défaut est actif.
+        assert!(RgbFile::default().enabled);
     }
 }

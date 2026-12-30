@@ -70,10 +70,14 @@ pub enum Command {
     /// Souris : raccourcis sur appui long. Seuil en millisecondes et, pour chaque bouton
     /// (3, 4 ou 5), le nouveau raccourci (None = appui normal, aucun raccourci).
     SetMouseHold { threshold_ms: u16, bindings: Vec<(u8, Option<HoldAction>)> },
-    /// Enregistre les profils RGB par jeu et le réglage du changement automatique.
-    SaveRgbProfiles { auto: bool, profiles: Vec<RgbProfile> },
+    /// Enregistre les profils RGB par jeu, l'interrupteur général et le réglage du changement
+    /// automatique.
+    SaveRgbProfiles { enabled: bool, auto: bool, profiles: Vec<RgbProfile> },
     /// Applique tout de suite un profil RGB par jeu sur le clavier (même sans jeu au premier plan).
     ApplyRgbProfile { name: String },
+    /// Retire le profil RGB actuellement affiché sur le clavier : le réactif logiciel ou l'effet
+    /// d'éclairage choisi reprennent la main tout de suite, sans attendre de quitter le jeu.
+    ClearRgbProfile,
     /// Commence l'enregistrement d'une macro (nom, raccourci de lecture 0 ou F6–F12).
     MacroRecordStart { name: String, hotkey: u16 },
     /// Arrête l'enregistrement de macro ; save = vrai pour l'enregistrer, faux pour l'abandonner.
@@ -150,6 +154,9 @@ pub struct DeviceState {
     pub buttons: Option<Result<Vec<ButtonSlot>, String>>,
     /// Clavier : vrai quand l'effet réactif logiciel est en cours.
     pub reactive: bool,
+    /// Clavier : nom du profil RGB de jeu actuellement affiché sur ses touches (il passe avant le
+    /// réactif logiciel et l'effet d'éclairage choisi tant qu'il est affiché).
+    pub rgb_shown: Option<String>,
     /// Souris : réglages et compteur du calculateur de piles rechargeables.
     pub piles: Option<PileCfg>,
 }
@@ -173,6 +180,7 @@ impl DeviceState {
             brightness: None,
             buttons: None,
             reactive: false,
+            rgb_shown: None,
             piles: None,
         }
     }
@@ -455,6 +463,9 @@ impl Worker {
             self.check_battery_alert(pid, level, charging);
         }
         state.reactive = self.reactive.as_ref().map(|r| r.pid) == Some(pid);
+        if def.kind == DeviceKind::Keyboard {
+            state.rgb_shown = self.rgb_shown.clone();
+        }
         state
     }
 
@@ -528,6 +539,35 @@ impl Worker {
         }
     }
 
+    /// Prévient l'interface quand le profil RGB de jeu affiché sur le clavier change (affiché,
+    /// retiré, remplacé) : la carte Réactif et la carte Profils RGB en ont besoin tout de suite.
+    fn push_rgb_state(&mut self) {
+        let Some(state) = self.states.get_mut(&devices::HUNTSMAN.pid) else { return };
+        if state.rgb_shown == self.rgb_shown {
+            return;
+        }
+        state.rgb_shown = self.rgb_shown.clone();
+        let snapshot = state.clone();
+        self.emit(Event::Snapshot(snapshot));
+    }
+
+    /// Retire le profil RGB de jeu affiché sur le clavier (interrupteur général décoché ou bouton
+    /// « Retirer ») : le réactif logiciel reprend l'éclairage tout de suite s'il est actif, sinon
+    /// l'effet d'éclairage choisi revient.
+    fn withdraw_rgb_profile(&mut self) {
+        self.rgb_manual = false;
+        if self.rgb_shown.take().is_some() {
+            if self.reactive.is_some() {
+                if let Some(active) = self.reactive.as_mut() {
+                    active.session.invalidate();
+                    active.last_tick = Instant::now();
+                }
+            } else {
+                self.restore_effect(devices::HUNTSMAN.pid);
+            }
+        }
+    }
+
     /// Affiche un profil RGB de jeu sur le clavier (image personnalisée : une couleur par touche).
     /// Renvoie vrai si le clavier a accepté l'image.
     fn apply_rgb_frame(&mut self, p: &RgbProfile) -> bool {
@@ -550,7 +590,15 @@ impl Worker {
     /// Le profil du jeu passe avant le réactif logiciel : tant qu'il est affiché (`rgb_shown`),
     /// `tick_reactive` n'écrit rien sur le clavier. Le réactif reste activé, continue de suivre les
     /// appuis et reprend l'éclairage dès qu'on quitte le jeu.
+    ///
+    /// Interrupteur général décoché (`rgb.enabled` faux) : aucun profil n'est jamais affiché, le
+    /// réactif logiciel ou l'effet d'éclairage choisi gardent le clavier même en jeu.
     fn check_game_profile(&mut self) {
+        if !self.rgb.enabled {
+            self.rgb_target = None;
+            self.withdraw_rgb_profile();
+            return;
+        }
         let (exe, path) = rgbprofiles::foreground_process();
         let target = if self.rgb.auto {
             self.rgb.profiles.iter().find(|p| p.matches(&exe, &path)).cloned()
@@ -563,7 +611,6 @@ impl Worker {
             self.rgb_target = target_name;
             self.rgb_muted = false;
         }
-        let pid = devices::HUNTSMAN.pid;
         if let Some(p) = target {
             // Un effet d'éclairage choisi à la main pendant ce jeu est respecté jusqu'au jeu suivant.
             if self.rgb_muted {
@@ -582,19 +629,9 @@ impl Worker {
         if self.rgb_manual {
             return; // profil appliqué volontairement à la main : on le laisse affiché
         }
-        if self.rgb_shown.take().is_some() {
-            if self.reactive.is_some() {
-                // On quitte le jeu alors que le réactif logiciel est actif : il reprend l'éclairage
-                // du clavier (sans repasser par l'effet firmware), avec une image complète tout de suite.
-                if let Some(active) = self.reactive.as_mut() {
-                    active.session.invalidate();
-                    active.last_tick = Instant::now();
-                }
-            } else {
-                // On quitte le jeu : l'effet d'éclairage choisi revient sur le clavier.
-                self.restore_effect(pid);
-            }
-        }
+        // On quitte le jeu : le réactif logiciel reprend l'éclairage du clavier (sans repasser par
+        // l'effet firmware), avec une image complète tout de suite ; sinon l'effet choisi revient.
+        self.withdraw_rgb_profile();
     }
 
     /// Compteur des piles : ajoute le temps écoulé depuis le tour précédent pour chaque souris
@@ -885,9 +922,9 @@ impl Worker {
                 self.push_piles(pid);
                 self.toast(true, "Piles changées : le compteur d'utilisation repart de zéro".to_string());
             }
-            Command::SaveRgbProfiles { auto, profiles } => {
+            Command::SaveRgbProfiles { enabled, auto, profiles } => {
                 let profiles: Vec<RgbProfile> = profiles.into_iter().take(rgbprofiles::MAX_PROFILES).collect();
-                self.rgb = RgbFile { auto, profiles };
+                self.rgb = RgbFile { enabled, auto, profiles };
                 match rgbprofiles::save(&self.rgb) {
                     Ok(()) => self.toast(true, "Profils RGB enregistrés".to_string()),
                     Err(e) => self.toast(false, format!("Profils RGB non enregistrés : {e}")),
@@ -895,25 +932,60 @@ impl Worker {
                 // Le jeu au premier plan est recontrôlé tout de suite ; un profil affiché est
                 // réappliqué pour que des couleurs ou un dossier de jeu modifiés soient pris en compte.
                 self.rgb_muted = false;
-                if self.rgb_shown.is_some() && !self.rgb_manual {
+                if !self.rgb.enabled {
+                    // Interrupteur général décoché : le profil affiché est retiré tout de suite et
+                    // le réactif logiciel (ou l'effet choisi) reprend le clavier, même en jeu.
+                    self.rgb_target = None;
+                    self.withdraw_rgb_profile();
+                } else if self.rgb_shown.is_some() && !self.rgb_manual {
                     self.rgb_shown = None;
                 }
                 self.last_game = Instant::now();
                 self.check_game_profile();
             }
-            Command::ApplyRgbProfile { name } => match self.rgb.profiles.iter().find(|p| p.name == name).cloned() {
-                Some(p) => {
-                    if self.apply_rgb_frame(&p) {
-                        self.rgb_shown = Some(p.name.clone());
-                        self.rgb_manual = true;
-                        self.rgb_muted = false;
-                        self.toast(true, format!("Profil RGB « {} » affiché sur le clavier", p.name));
-                    } else {
-                        self.toast(false, format!("Profil RGB « {} » : le clavier n'a pas répondu", p.name));
-                    }
+            Command::ApplyRgbProfile { name } => {
+                if !self.rgb.enabled {
+                    self.toast(false, "Profils de jeu désactivés : cochez « Activer les profils de jeu » pour en appliquer un".to_string());
+                    return;
                 }
-                None => self.toast(false, format!("Profil RGB « {name} » introuvable")),
-            },
+                match self.rgb.profiles.iter().find(|p| p.name == name).cloned() {
+                    Some(p) => {
+                        if self.apply_rgb_frame(&p) {
+                            self.rgb_shown = Some(p.name.clone());
+                            self.rgb_manual = true;
+                            self.rgb_muted = false;
+                            let text = if self.reactive.is_some() {
+                                format!("Profil RGB « {} » affiché : le réactif reprendra la main dès que vous le retirerez (bouton « Retirer »)", p.name)
+                            } else {
+                                format!("Profil RGB « {} » affiché sur le clavier", p.name)
+                            };
+                            self.toast(true, text);
+                        } else {
+                            self.toast(false, format!("Profil RGB « {} » : le clavier n'a pas répondu", p.name));
+                        }
+                    }
+                    None => self.toast(false, format!("Profil RGB « {name} » introuvable")),
+                }
+            }
+            Command::ClearRgbProfile => {
+                if self.rgb_shown.is_some() {
+                    // Le retrait vaut pour le jeu en cours : son profil ne se réaffiche pas tout
+                    // seul tant qu'il reste au premier plan (il revient au jeu suivant).
+                    if self.rgb_target.is_some() {
+                        self.rgb_muted = true;
+                    }
+                    let reactive_on = self.reactive.is_some();
+                    self.withdraw_rgb_profile();
+                    let text = if reactive_on {
+                        "Profil RGB retiré : le mode réactif logiciel reprend le clavier"
+                    } else {
+                        "Profil RGB retiré : l'effet d'éclairage choisi revient"
+                    };
+                    self.toast(true, text.to_string());
+                } else {
+                    self.toast(false, "Aucun profil RGB n'est affiché sur le clavier".to_string());
+                }
+            }
             Command::MacroRecordStart { name, hotkey } => self.start_recording(name, hotkey),
             Command::MacroRecordStop { save } => self.finish_recording(save, false),
             Command::MacroPlay { name } => match self.macros.iter().find(|m| m.name == name).cloned() {
@@ -1592,6 +1664,9 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                     worker.last_game = now;
                     worker.check_game_profile();
                 }
+                // Le profil RGB affiché (ou retiré) est annoncé à l'interface sans attendre la
+                // prochaine relecture complète : la carte Réactif et la carte Profils RGB le montrent.
+                worker.push_rgb_state();
                 // Relecture complète (batterie, présence…) différée pendant le mode réactif.
                 if worker.reactive.is_none() && last_refresh.elapsed() >= AUTO_REFRESH {
                     worker.refresh();
@@ -1604,6 +1679,128 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
             }
         })
         .expect("impossible de lancer le thread de fond");
+}
+
+#[cfg(test)]
+mod rgb_tests {
+    use super::*;
+
+    /// Worker sans matériel ni fichier : seuls les états internes des profils RGB sont manipulés.
+    fn worker_vide() -> (Worker, Receiver<Event>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = Worker {
+            tx,
+            handles: HashMap::new(),
+            states: HashMap::new(),
+            reactive: None,
+            tune: ReactiveTune::default(),
+            snap_on: false,
+            snap_scans: Vec::new(),
+            snap_capture: None,
+            hook_rx: None,
+            macros: Vec::new(),
+            recording: None,
+            hotkey_down: false,
+            last_watch: Instant::now(),
+            watch_interval: DPI_WATCH,
+            batt_smooth: HashMap::new(),
+            batt_alert: HashMap::new(),
+            last_effect: HashMap::new(),
+            piles: PileBook::default(),
+            piles_dirty: false,
+            last_piles_tick: Instant::now(),
+            last_piles_save: Instant::now(),
+            rgb: RgbFile::default(),
+            rgb_shown: None,
+            rgb_manual: false,
+            rgb_muted: false,
+            rgb_target: None,
+            last_game: Instant::now(),
+            hold: HoldCfg::default(),
+            hold_rx: None,
+            shown_present: None,
+        };
+        (w, rx)
+    }
+
+    fn reactive_actif() -> ActiveReactive {
+        let mut session = Reactive::new();
+        // Comme après un premier rendu : la session a déjà envoyé une image personnalisée.
+        session.custom_sent = true;
+        ActiveReactive {
+            pid: devices::HUNTSMAN.pid,
+            session,
+            restore: (Effect::Static, (0x44, 0xD6, 0x2C), 128),
+            last_tick: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn retirer_le_profil_rend_le_clavier_au_reactif() {
+        let (mut w, _rx) = worker_vide();
+        w.rgb_shown = Some("Valorant".into());
+        w.rgb_manual = true;
+        w.rgb_target = Some("Valorant".into());
+        w.reactive = Some(reactive_actif());
+        // Bouton « Retirer » (même chemin que l'interrupteur décoché) : le profil affiché disparaît,
+        // le choix manuel est oublié et la session réactive redemande une image complète tout de suite.
+        w.withdraw_rgb_profile();
+        assert_eq!(w.rgb_shown, None);
+        assert!(!w.rgb_manual);
+        let active = w.reactive.as_ref().expect("le réactif reste actif");
+        assert!(active.session.full_frame_pending(), "la prochaine image réactive doit être complète");
+        // Rien à retirer : sans effet, et le réactif n'est pas perturbé.
+        let (mut w2, _rx2) = worker_vide();
+        w2.reactive = Some(reactive_actif());
+        w2.withdraw_rgb_profile();
+        assert!(!w2.reactive.as_ref().unwrap().session.full_frame_pending());
+    }
+
+    #[test]
+    fn interrupteur_general_retire_le_profil_et_bloque_le_jeu() {
+        let (mut w, _rx) = worker_vide();
+        w.rgb.enabled = false;
+        w.rgb_shown = Some("Valorant".into());
+        w.rgb_manual = true;
+        w.rgb_target = Some("Valorant".into());
+        w.rgb_muted = false;
+        w.reactive = Some(reactive_actif());
+        // Interrupteur décoché : même avec un profil correspondant au premier plan, rien n'est
+        // affiché, le profil en cours est retiré et le réactif reprend le clavier.
+        w.check_game_profile();
+        assert_eq!(w.rgb_shown, None);
+        assert_eq!(w.rgb_target, None);
+        assert!(!w.rgb_manual);
+        assert!(w.reactive.is_some());
+        assert!(w.reactive.as_ref().unwrap().session.full_frame_pending());
+        // Réactif éteint et rien d'affiché : le contrôle ne touche à rien.
+        w.reactive = None;
+        w.check_game_profile();
+        assert_eq!(w.rgb_shown, None);
+        assert_eq!(w.rgb_target, None);
+    }
+
+    #[test]
+    fn etat_du_clavier_expose_le_profil_affiche() {
+        // Un état de clavier porte le nom du profil affiché ; les autres appareils restent à None.
+        // (Réactif actif pour que le retrait ne touche pas au vrai clavier : pas d'écriture HID en test.)
+        let (mut w, _rx) = worker_vide();
+        let mut st = DeviceState::initial(devices::HUNTSMAN);
+        assert_eq!(st.rgb_shown, None);
+        st.rgb_shown = Some("valorant".into());
+        assert_eq!(st.rgb_shown.as_deref(), Some("valorant"));
+        assert_eq!(DeviceState::initial(devices::BASILISK).rgb_shown, None);
+        w.rgb.enabled = false;
+        w.rgb_shown = Some("valorant".into());
+        w.rgb_target = Some("valorant".into());
+        w.reactive = Some(reactive_actif());
+        w.check_game_profile();
+        assert_eq!(w.rgb_shown, None);
+        assert_eq!(w.rgb_target, None);
+        w.rgb_shown = Some("autre".into());
+        w.check_game_profile();
+        assert_eq!(w.rgb_shown, None);
+    }
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ on:
       version:
         description: "Version à publier (ex. 0.5.1)"
         required: true
-        default: "0.7.3"
+        default: "0.7.4"
 
 permissions:
   contents: write
@@ -107,6 +107,11 @@ jobs:
             ## Razer-Rust v${{ steps.ver.outputs.version }}
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
+
+            ### Nouveautés de la v0.7.4
+            - **Interrupteur général des profils de jeu** : une nouvelle case « Activer les profils de jeu » en tête de la carte Profils RGB par jeu. Décochée, aucun profil n'est plus affiché sur le clavier, même quand un jeu associé est au premier plan : le profil en cours est retiré sur-le-champ et le mode réactif logiciel (ou l'effet d'éclairage choisi) reprend la main tout de suite, y compris en pleine partie. Les profils restent enregistrés et la coche est conservée au démarrage suivant ; une pastille « DÉSACTIVÉS » le rappelle dans l'en-tête de la carte.
+            - **Bouton « Retirer » sur le profil affiché** : le profil actuellement affiché sur le clavier porte une pastille « AFFICHÉ » et un bouton « Retirer » à la place d'« Appliquer ». Un clic retire le profil immédiatement et rend le clavier au réactif logiciel s'il est actif (sinon à l'effet d'éclairage choisi), sans attendre de quitter le jeu ; le profil ne revient pas tant que vous restez dans ce jeu.
+            - **Carte Réactif plus claire** : quand un profil de jeu occupe le clavier pendant que le réactif est activé, la carte Réactif l'indique en orange et rappelle comment récupérer le réactif tout de suite (bouton « Retirer » ou case « Activer les profils de jeu »).
 
             ### Nouveautés de la v0.7.3
             - **Profil RGB de jeu prioritaire sur le réactif logiciel** : quand un jeu associé à un profil est au premier plan, c'est le profil du jeu qui éclaire le clavier, même si le réactif logiciel est activé. Le réactif reste activé, continue de suivre les appuis et reprend l'éclairage tout seul dès que vous quittez le jeu, sans avoir à le réactiver. Un profil appliqué à la main (sans jeu au premier plan) cède toujours la place au réactif quand vous l'activez.

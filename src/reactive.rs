@@ -1102,6 +1102,12 @@ impl Reactive {
         self.force = true;
     }
 
+    /// Vrai quand la prochaine image doit être renvoyée au clavier même si elle n'a pas changé
+    /// (image complète demandée par `invalidate`).
+    pub fn full_frame_pending(&self) -> bool {
+        self.force
+    }
+
     fn next_unit(&mut self) -> f32 {
         // Générateur xorshift : rapide, sans dépendance.
         let mut x = self.rng;

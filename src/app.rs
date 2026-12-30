@@ -429,6 +429,9 @@ pub struct App {
     // -- Souris : raccourcis sur appui long (bouton maintenu au-delà d'un seuil), enregistrés et actifs au démarrage --
     mouse_hold: HoldCfg,
     // -- Profils RGB par jeu (clavier) : une couleur par touche, affichée quand le jeu est au premier plan --
+    /// Interrupteur général des profils de jeu (décoché : aucun profil affiché sur le clavier, le
+    /// réactif logiciel ou l'effet d'éclairage choisi reprennent la main même en jeu).
+    rgb_enabled: bool,
     rgb_auto: bool,
     rgb_profiles: Vec<RgbProfile>,
     /// Profil en cours d'édition dans l'interface (nouveau ou existant).
@@ -503,7 +506,7 @@ impl App {
         let profile_names = if selected == MACROS_ID { Vec::new() } else { profiles::list(selected) };
         // Profils RGB par jeu enregistrés (fichier %APPDATA%\RazerRust\rgb_profiles.json).
         let rgb_file = rgbprofiles::load();
-        let (rgb_auto_init, rgb_profiles_init) = (rgb_file.auto, rgb_file.profiles);
+        let (rgb_enabled_init, rgb_auto_init, rgb_profiles_init) = (rgb_file.enabled, rgb_file.auto, rgb_file.profiles);
         // Vérification de mise à jour en arrière-plan : n'a jamais bloqué le démarrage.
         let update_rx = Some(spawn_update_check(&cc.egui_ctx));
         Self {
@@ -522,6 +525,7 @@ impl App {
             snap_scans: crate::reactive::SNAP_SCANS_DEFAULT.to_vec(),
             snap_capture: None,
             mouse_hold: HoldCfg::default(),
+            rgb_enabled: rgb_enabled_init,
             rgb_auto: rgb_auto_init,
             rgb_profiles: rgb_profiles_init,
             rgb_edit: None,
@@ -3706,8 +3710,13 @@ impl App {
     /// associé est au premier plan. Razer-Rust ne lit pas les raccourcis des jeux : les couleurs
     /// se peignent à la main sur un mini-clavier, puis le profil est appliqué automatiquement.
     fn rgb_profiles_card(&mut self, ui: &mut Ui) {
+        let enabled = self.rgb_enabled;
+        let mut enabled_val = enabled;
         let auto = self.rgb_auto;
         let mut auto_val = auto;
+        // Profil actuellement affiché sur le clavier (renseigné par le worker, même en jeu).
+        let shown = self.states.get(&crate::devices::HUNTSMAN.pid).and_then(|s| s.rgb_shown.clone());
+        let mut clear_shown = false;
         let profiles = self.rgb_profiles.clone();
         let confirming = self.confirm_rgb_delete.clone();
         let mut open_new = false;
@@ -3730,6 +3739,9 @@ impl App {
                 let row_w = ui.available_width();
                 ui.allocate_ui_with_layout(Vec2::new(row_w, 34.0), Layout::right_to_left(Align::Center), |ui| {
                     pill(ui, &format!("{} / {} profils", profiles.len(), rgbprofiles::MAX_PROFILES), TEXT_SOFT, CHIP_BG, CARD_BORDER);
+                    if !enabled {
+                        pill(ui, "DÉSACTIVÉS", WARN, Color32::from_rgb(0x2A, 0x22, 0x10), Color32::from_rgb(0x6B, 0x56, 0x29));
+                    }
                 });
             });
             ui.add_space(2.0);
@@ -3745,8 +3757,22 @@ impl App {
                     .color(MUTED),
             );
             ui.add_space(6.0);
-            ui.checkbox(&mut auto_val, RichText::new("Changer automatiquement de profil quand le jeu est au premier plan").size(12.5).color(TEXT_SOFT))
-                .on_hover_text("Décoché : les profils ne s'affichent que quand vous cliquez sur « Appliquer ».");
+            ui.checkbox(&mut enabled_val, RichText::new("Activer les profils de jeu").size(13.0).color(if enabled { TEXT } else { WARN }).strong())
+                .on_hover_text("Décoché : aucun profil n'est affiché sur le clavier, même quand le jeu est au premier plan ; le mode réactif logiciel et l'effet d'éclairage choisi reprennent la main tout de suite.");
+            ui.label(
+                RichText::new(if enabled {
+                    "Décochez cette case pour désactiver tous les profils de jeu d'un coup : le profil affiché est retiré et le mode réactif logiciel (ou l'effet d'éclairage choisi) reprend le clavier, même en pleine partie. Vos profils restent enregistrés."
+                } else {
+                    "Profils de jeu désactivés : aucun profil n'est affiché sur le clavier. Le mode réactif logiciel et l'effet d'éclairage choisi gardent la main, même quand un jeu est au premier plan. Recochez la case pour réactiver vos profils."
+                })
+                    .size(11.5)
+                    .color(if enabled { MUTED } else { WARN }),
+            );
+            if enabled {
+                ui.add_space(4.0);
+                ui.checkbox(&mut auto_val, RichText::new("Changer automatiquement de profil quand le jeu est au premier plan").size(12.5).color(TEXT_SOFT))
+                    .on_hover_text("Décoché : les profils ne s'affichent que quand vous cliquez sur « Appliquer ».");
+            }
             ui.add_space(8.0);
 
             // ---- Liste des profils enregistrés ----
@@ -3761,8 +3787,12 @@ impl App {
                     .show(ui, |ui| {
                         for p in &profiles {
                             let is_confirm = confirming.as_deref() == Some(p.name.as_str());
+                            let show = shown.as_deref() == Some(p.name.as_str());
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&p.name).size(13.0).color(TEXT).strong());
+                                if show {
+                                    pill(ui, "AFFICHÉ", ACCENT, ACCENT_DARK, ACCENT_BORDER);
+                                }
                                 let sub = if !p.exe.trim().is_empty() {
                                     p.exe.clone()
                                 } else if !p.dir.trim().is_empty() {
@@ -3784,8 +3814,14 @@ impl App {
                                         if action_button(ui, "Suppr.", false) {
                                             ask_delete = Some(p.name.clone());
                                         }
-                                        if action_button(ui, "Appliquer", false) {
-                                            apply = Some(p.name.clone());
+                                        if show {
+                                            if action_button(ui, "Retirer", true) {
+                                                clear_shown = true;
+                                            }
+                                        } else if enabled {
+                                            if action_button(ui, "Appliquer", false) {
+                                                apply = Some(p.name.clone());
+                                            }
                                         }
                                         if action_button(ui, "Modifier", false) {
                                             open_edit = Some(p.name.clone());
@@ -4126,7 +4162,7 @@ impl App {
                     }
                 }
                 self.rgb_profiles = list;
-                self.send(Command::SaveRgbProfiles { auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
+                self.send(Command::SaveRgbProfiles { enabled: self.rgb_enabled, auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
                 window_pick = None;
             }
         } else if cancel_edit {
@@ -4135,12 +4171,19 @@ impl App {
         }
         self.rgb_edit = edit;
         self.rgb_window_pick = window_pick;
-        if auto_val != auto {
+        if enabled_val != enabled {
+            self.rgb_enabled = enabled_val;
+            self.send(Command::SaveRgbProfiles { enabled: self.rgb_enabled, auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
+        }
+        if enabled && auto_val != auto {
             self.rgb_auto = auto_val;
-            self.send(Command::SaveRgbProfiles { auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
+            self.send(Command::SaveRgbProfiles { enabled: self.rgb_enabled, auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
         }
         if let Some(name) = apply {
             self.send(Command::ApplyRgbProfile { name });
+        }
+        if clear_shown {
+            self.send(Command::ClearRgbProfile);
         }
         if let Some(name) = ask_delete {
             self.confirm_rgb_delete = Some(name);
@@ -4156,7 +4199,7 @@ impl App {
                 self.rgb_edit = None;
                 self.rgb_window_pick = None;
             }
-            self.send(Command::SaveRgbProfiles { auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
+            self.send(Command::SaveRgbProfiles { enabled: self.rgb_enabled, auto: self.rgb_auto, profiles: self.rgb_profiles.clone() });
         }
     }
     // -- Réactif logiciel (clavier) --
@@ -4198,6 +4241,14 @@ impl App {
                         .size(11.5)
                         .color(MUTED),
                 );
+                if let Some(name) = &state.rgb_shown {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Profil RGB « {name} » affiché sur le clavier : il passe avant le réactif. Le réactif reprend tout seul dès que vous quittez le jeu, ou tout de suite si vous retirez le profil (bouton « Retirer » dans la carte Profils RGB par jeu ci-dessous), ou si vous décochez « Activer les profils de jeu »."))
+                            .size(12.0)
+                            .color(WARN),
+                    );
+                }
             } else {
                 ui.label(
                     RichText::new("Chaque appui allume la touche avec une couleur aléatoire (ou une couleur fixe au choix). La montée est progressive : environ 24 % par appui, 4 à 5 appuis rapides (ou une touche tenue un moment) pour atteindre 100 % et diffuser la couleur en halo sur les touches voisines, puis tout s'éteint doucement. Remplace l'effet choisi ci-dessus pendant l'activation et s'affiche en direct dans le schéma.")
