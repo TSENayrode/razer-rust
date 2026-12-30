@@ -1,9 +1,9 @@
 ; Installateur Windows de Razer-Rust (Inno Setup 6).
-; Compilé par GitHub Actions : ISCC.exe /DMyAppVersion=0.7.5 installer\razer-rust.iss
+; Compilé par GitHub Actions : ISCC.exe /DMyAppVersion=0.7.6 installer\razer-rust.iss
 ; Produit dist\razer-rust-<version>-setup.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.7.5"
+  #define MyAppVersion "0.7.6"
 #endif
 
 #define MyAppName "Razer-Rust"

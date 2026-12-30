@@ -1151,6 +1151,18 @@ impl Reactive {
         self.force
     }
 
+    /// Après une veille de l'ordinateur : les touches tenues au moment de l'endormissement n'ont
+    /// jamais été relâchées (aucun relâchement n'arrive pendant la veille). On les oublie toutes
+    /// et on redemande une image complète, même si elle est toute noire : le clavier ne garde
+    /// ainsi aucune touche allumée pour rien au réveil.
+    pub fn release_all(&mut self) {
+        for cell in &mut self.cells {
+            cell.held = false;
+            cell.level = 0.0;
+        }
+        self.force = true;
+    }
+
     fn next_unit(&mut self) -> f32 {
         // Générateur xorshift : rapide, sans dépendance.
         let mut x = self.rng;
@@ -1512,5 +1524,28 @@ mod tests {
         assert_eq!(forced, [[(0, 0, 0); COLS]; ROWS]);
         // Une seule fois : l'image suivante, inchangée, n'est plus renvoyée.
         assert!(r.tick(t + Duration::from_millis(300), tune).is_none());
+    }
+
+    #[test]
+    fn apres_une_veille_les_touches_oubliees_sont_relachees_et_l_image_renvoyee() {
+        // Une touche tenue juste avant la veille n'est jamais relâchée pendant celle-ci : au
+        // réveil, le réactif doit l'oublier et renvoyer une image complète, même toute noire.
+        let tune = ReactiveTune::default();
+        let t0 = Instant::now();
+        let mut r = Reactive::new();
+        r.on_key(key(0x1E, false, true), tune);
+        let lit = r.tick(t0 + Duration::from_millis(40), tune).expect("image avec la touche allumée");
+        assert!(lit.iter().flatten().any(|&rgb| rgb != (0, 0, 0)));
+        // Veille : aucune image n'est calculée pendant ce temps ; au réveil, on oublie les touches.
+        r.release_all();
+        assert!(r.full_frame_pending());
+        let apres = r.tick(t0 + Duration::from_secs(600), tune).expect("image complète renvoyée");
+        assert_eq!(apres, [[(0, 0, 0); COLS]; ROWS], "plus aucune touche allumée après la veille");
+        // L'image n'étant pas changée ensuite, rien n'est renvoyé inutilement.
+        assert!(r.tick(t0 + Duration::from_secs(600) + Duration::from_millis(40), tune).is_none());
+        // La touche peut être ré-appuyée normalement : elle n'est plus considérée comme tenue.
+        r.on_key(key(0x1E, false, true), tune);
+        let re = r.tick(t0 + Duration::from_secs(600) + Duration::from_millis(80), tune).expect("nouvel appui pris en compte");
+        assert!(re.iter().flatten().any(|&rgb| rgb != (0, 0, 0)));
     }
 }

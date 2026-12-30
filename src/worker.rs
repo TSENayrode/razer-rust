@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::desired::{self, Desired};
 use crate::devices::{self, by_pid, DeviceDef, DeviceKind};
 use crate::hid::enumerate_hid;
 use crate::macros::{self, Macro, MacroEvent};
@@ -21,6 +22,16 @@ use crate::tray;
 const AUTO_REFRESH: Duration = Duration::from_secs(8);
 /// Sondage léger de l'étage DPI actif : le bouton DPI physique est pris en compte en moins d'une seconde.
 const DPI_WATCH: Duration = Duration::from_millis(650);
+/// Après une veille de l'ordinateur (ou le retour d'un appareil), durée pendant laquelle les
+/// réglages sont retentés tant que l'appareil ne répond pas encore.
+const REVEIL_FENETRE: Duration = Duration::from_secs(25);
+/// Délai entre deux tentatives de remise des réglages après un réveil.
+const REVEIL_ESSAI: Duration = Duration::from_millis(400);
+/// Mode réactif : durée pendant laquelle on retente l'écriture sur le clavier (poignée rouverte,
+/// image complète renvoyée) après un échec — réveil, clavier qui se réinitialise — avant d'abandonner.
+const REACTIF_ECHEC_MAX: Duration = Duration::from_secs(4);
+/// Écart entre l'attente demandée et l'attente réelle au-delà duquel l'ordinateur s'est endormi.
+const VEILLE_ECART: Duration = Duration::from_secs(3);
 /// Alerte « batterie faible » : déclenchée à partir de ce niveau (%), effacée au retour à ce seuil (%).
 pub const BATT_LOW: u8 = 20;
 const BATT_OK: u8 = 25;
@@ -210,6 +221,9 @@ struct ActiveReactive {
     /// Effet firmware à remettre en quittant le mode.
     restore: (Effect, (u8, u8, u8), u8),
     last_tick: Instant,
+    /// Instant du premier échec d'écriture consécutif (veille, clavier qui se réinitialise) :
+    /// la session est retentée avec une poignée neuve tant que ça dure moins de REACTIF_ECHEC_MAX.
+    echec_depuis: Option<Instant>,
 }
 
 /// Enregistrement de macro en cours.
@@ -336,6 +350,17 @@ struct Worker {
     /// Dernière liste de présence *envoyée* à l'interface : on ne réveille la fenêtre que si un
     /// appareil est branché ou débranché, pas à chaque sondage.
     shown_present: Option<Vec<u16>>,
+    /// Réglages choisis par l'utilisateur pour chaque appareil (relus de settings.json au
+    /// démarrage) : ce sont eux qui sont remis après une veille.
+    desired: HashMap<u16, Desired>,
+    /// Appareils dont les réglages restent à remettre après un réveil : PID -> date limite des essais.
+    a_remettre: HashMap<u16, Instant>,
+    /// Instant du prochain essai de remise des réglages.
+    prochain_essai: Instant,
+    /// Dernier dialogue connu avec chaque appareil : vrai s'il a répondu, faux s'il était absent ou
+    /// endormi. Le passage de faux à vrai déclenche la remise des réglages : la souris sans fil ou
+    /// le clavier qui revient après un sommeil les retrouve ainsi tout de suite.
+    joignable: HashMap<u16, bool>,
 }
 
 impl Worker {
@@ -400,6 +425,7 @@ impl Worker {
             }
             // Batterie : au prochain branchement, la première lecture sera reprise telle quelle.
             self.batt_smooth.remove(&pid);
+            self.joignable.insert(pid, false);
             return state;
         }
         if let Err(e) = self.device(pid) {
@@ -420,6 +446,7 @@ impl Worker {
             if def.lighting {
                 state.brightness = Some(Err(e));
             }
+            self.note_joignable(pid, false, Instant::now());
             return state;
         }
         let dev = self.handles.get(&pid).unwrap();
@@ -462,6 +489,21 @@ impl Worker {
             let charging = matches!(state.charging, Some(Ok(true)));
             self.check_battery_alert(pid, level, charging);
         }
+        // L'appareil a-t-il répondu ? (Souris : lecture DPI ; clavier : lecture de la luminosité.)
+        let joignable = if def.dpi {
+            matches!(state.dpi, Some(Ok(_)))
+        } else if def.lighting {
+            matches!(state.brightness, Some(Ok(_)))
+        } else {
+            true
+        };
+        // Premier dialogue réussi avec cet appareil : on retient ce qu'il contient déjà (luminosité,
+        // sensibilité, étages, sondage, boutons) pour pouvoir le remettre tel quel après une veille,
+        // même si l'utilisateur n'a encore rien changé depuis le lancement.
+        if joignable && self.joignable.get(&pid) != Some(&true) && !self.desired.contains_key(&pid) {
+            self.semer_reglages(pid, &def, &state);
+        }
+        self.note_joignable(pid, joignable, Instant::now());
         state.reactive = self.reactive.as_ref().map(|r| r.pid) == Some(pid);
         if def.kind == DeviceKind::Keyboard {
             state.rgb_shown = self.rgb_shown.clone();
@@ -518,15 +560,295 @@ impl Worker {
         );
     }
 
+    /// Effet d'éclairage choisi par l'utilisateur pour cet appareil : le réglage enregistré
+    /// (settings.json), sinon le dernier effet appliqué pendant la session, sinon le vert par défaut.
+    fn effet_voulu(&self, pid: u16) -> (Effect, (u8, u8, u8), u8) {
+        if let Some(e) = self.desired.get(&pid).and_then(|d| d.effect_rgb()) {
+            return e;
+        }
+        self.last_effect.get(&pid).copied().unwrap_or(DEFAULT_EFFECT)
+    }
+
     /// Remet sur l'appareil l'effet d'éclairage choisi par l'utilisateur (ou le vert par défaut).
     /// Renvoie vrai si l'écriture a réussi.
     fn restore_effect(&mut self, pid: u16) -> bool {
         let Some(def) = by_pid(pid) else { return false };
-        let (effect, rgb, speed) = self.last_effect.get(&pid).copied().unwrap_or(DEFAULT_EFFECT);
+        let (effect, rgb, speed) = self.effet_voulu(pid);
         match self.device(pid) {
             Ok(dev) => dev.set_effect(def.led, effect, rgb, speed).is_ok(),
             Err(_) => false,
         }
+    }
+
+    /// Note un réglage qui vient d'être accepté par l'appareil et l'enregistre sur disque : c'est
+    /// lui qui sera remis après une veille de l'ordinateur ou un réveil de l'appareil.
+    fn noter_reglage(&mut self, pid: u16, maj: impl FnOnce(&mut Desired)) {
+        let d = self.desired.entry(pid).or_default();
+        maj(d);
+        desired::save(&self.desired);
+    }
+
+    // ---- Réveil après une veille : remise des réglages ----
+
+    /// Au premier contact avec un appareil qui n'a encore aucun réglage enregistré : reprend son
+    /// état actuel (réglages retenus dans l'appareil lui-même) comme réglages souhaités. Ainsi une
+    /// installation neuve ou une mise à jour remet dès la première veille ce que l'appareil avait.
+    fn semer_reglages(&mut self, pid: u16, def: &DeviceDef, state: &DeviceState) {
+        let mut d = Desired::default();
+        if def.lighting {
+            if let Some(Ok(b)) = state.brightness {
+                d.brightness = Some(b);
+            }
+        }
+        if def.dpi {
+            if let Some(Ok((x, y))) = state.dpi {
+                d.dpi = Some([x, y]);
+            }
+            if let Some(Ok((active, stages))) = &state.stages {
+                if !stages.is_empty() {
+                    d.set_stages(*active, stages);
+                }
+            }
+            if let Some(Ok(hz)) = state.polling {
+                if matches!(hz, 125 | 500 | 1000) {
+                    d.poll_hz = Some(hz);
+                }
+            }
+            if let Some(Ok(slots)) = &state.buttons {
+                for b in slots {
+                    d.set_button(b.id, 0, &b.normal);
+                    d.set_button(b.id, 1, &b.hyper);
+                }
+            }
+        }
+        if !d.is_empty() {
+            self.desired.insert(pid, d);
+            desired::save(&self.desired);
+        }
+    }
+
+    /// Note le résultat d'un dialogue avec un appareil. Quand un appareil qui ne répondait plus
+    /// (absent, souris sans fil endormie, ordinateur en veille) répond de nouveau, ses réglages
+    /// sont programmés pour être remis tout de suite.
+    fn note_joignable(&mut self, pid: u16, joignable: bool, now: Instant) {
+        let avant = self.joignable.insert(pid, joignable);
+        if joignable && avant == Some(false) {
+            self.remettre_plus_tard(pid, now);
+        }
+    }
+
+    /// Programme la remise des réglages d'un appareil : elle sera retentée jusqu'à la date limite.
+    fn remettre_plus_tard(&mut self, pid: u16, now: Instant) {
+        let limite = now + REVEIL_FENETRE;
+        let slot = self.a_remettre.entry(pid).or_insert(limite);
+        if *slot < limite {
+            *slot = limite;
+        }
+    }
+
+    /// L'ordinateur sort de veille (ou d'hibernation) : on programme la remise des réglages de tous
+    /// les appareils connus, présents ou non (un appareil USB met parfois quelques secondes à
+    /// revenir), et le clavier en mode réactif renverra tout de suite une image complète.
+    fn sur_reveil(&mut self, now: Instant) {
+        let mut pids: Vec<u16> = devices::all().into_iter().map(|d| d.pid).collect();
+        for &pid in self.desired.keys().chain(self.states.keys()) {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        for pid in pids {
+            self.remettre_plus_tard(pid, now);
+        }
+        if let Some(active) = self.reactive.as_mut() {
+            active.session.custom_sent = false;
+            // Les touches tenues pendant la veille sont oubliées : image complète renvoyée au réveil.
+            active.session.release_all();
+            active.last_tick = now.checked_sub(FRAME_INTERVAL).unwrap_or(now);
+        }
+    }
+
+    /// Délai avant le prochain essai de remise des réglages (None si rien n'est en attente).
+    fn delai_reveil(&self, now: Instant) -> Option<Duration> {
+        if self.a_remettre.is_empty() {
+            None
+        } else {
+            Some(self.prochain_essai.saturating_duration_since(now))
+        }
+    }
+
+    /// Avance la remise des réglages après un réveil : un essai par appareil toutes les
+    /// REVEIL_ESSAI, jusqu'à ce que l'appareil réponde (ou que la date limite soit passée).
+    fn tick_reveil(&mut self, now: Instant) {
+        if self.a_remettre.is_empty() || now < self.prochain_essai {
+            return;
+        }
+        self.prochain_essai = now + REVEIL_ESSAI;
+        let pids: Vec<u16> = self.a_remettre.keys().copied().collect();
+        for pid in pids {
+            let Some(&limite) = self.a_remettre.get(&pid) else { continue };
+            let connecte = self.states.get(&pid).map(|s| s.connected).unwrap_or(false);
+            if !connecte {
+                // Appareil absent pour l'instant : son retour (refresh) le remettra en attente
+                // avec une nouvelle date limite ; on abandonne seulement si elle est dépassée.
+                if now >= limite {
+                    self.a_remettre.remove(&pid);
+                }
+                continue;
+            }
+            if self.remettre_reglages(pid) || now >= limite {
+                self.a_remettre.remove(&pid);
+            }
+        }
+    }
+
+    /// Remet sur un appareil les réglages que l'utilisateur lui avait appliqués, sans aucun message
+    /// à l'écran. Ne réécrit que ce qui a changé sur l'appareil (l'éclairage, illisible, est
+    /// toujours renvoyé). Renvoie vrai quand l'appareil a répondu et qu'il est à jour ; faux si
+    /// une écriture a échoué ou si l'appareil n'a pas répondu (nouvel essai plus tard).
+    fn remettre_reglages(&mut self, pid: u16) -> bool {
+        let Some(def) = by_pid(pid) else { return true };
+        let des = self.desired.get(&pid).cloned().unwrap_or_default();
+        let eclaire_par_mode = pid == devices::HUNTSMAN.pid && (self.reactive.is_some() || self.rgb_shown.is_some());
+        if des.is_empty() && !eclaire_par_mode {
+            return true; // rien n'a jamais été réglé ici : on ne touche à rien
+        }
+        let mut ok = true;
+
+        // 1) Éclairage : remis si l'effet choisi est connu, ou si le clavier doit retrouver le
+        // réactif logiciel ou son profil RGB ; jamais pendant une alerte « batterie faible ».
+        let alerte = self.batt_alert.get(&pid).map(|a| a.active).unwrap_or(false);
+        let eclairage_connu = des.effect_rgb().is_some()
+            || self.last_effect.contains_key(&pid)
+            || (pid == devices::HUNTSMAN.pid && (self.reactive.is_some() || self.rgb_shown.is_some()));
+        if def.lighting && eclairage_connu && !alerte && !self.remettre_eclairage(pid) {
+            ok = false;
+        }
+
+        // 2) Luminosité : renvoyée si elle diffère de celle enregistrée, ou si elle est illisible.
+        if let (true, Some(b)) = (def.lighting, des.brightness) {
+            match self.device(pid).and_then(|d| d.get_brightness(def.led)) {
+                Ok(v) if v == b => {}
+                _ => {
+                    if self.device(pid).and_then(|d| d.set_brightness(def.led, b)).is_err() {
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        // 3) Souris : sensibilité, étages, taux de sondage, boutons.
+        if def.dpi {
+            let clamp = |v: u16| v.clamp(100, def.dpi_max.max(100));
+            let etages = des.stages_dpi();
+            if let Some([x, y]) = des.dpi {
+                match self.device(pid).and_then(|d| d.get_dpi()) {
+                    Ok((cx, cy)) => {
+                        // La sensibilité lue doit correspondre au réglage choisi ou à l'un des
+                        // étages enregistrés : l'utilisateur a pu changer d'étage avec le bouton
+                        // physique de la souris, ce choix-là est respecté.
+                        let connu = (cx == clamp(x) && cy == clamp(y))
+                            || etages
+                                .as_ref()
+                                .map(|(_, st)| st.iter().any(|s| clamp(s.x) == cx && clamp(s.y) == cy))
+                                .unwrap_or(false);
+                        if !connu && self.device(pid).and_then(|d| d.set_dpi(x, y, def.dpi_max)).is_err() {
+                            ok = false;
+                        }
+                    }
+                    Err(_) => ok = false,
+                }
+            }
+            if let Some((active, stages)) = etages {
+                match self.device(pid).and_then(|d| d.get_dpi_stages()) {
+                    Ok((_, lus)) => {
+                        let attendus: Vec<(u16, u16)> = stages.iter().map(|s| (clamp(s.x), clamp(s.y))).collect();
+                        let actuels: Vec<(u16, u16)> = lus.iter().map(|s| (s.x, s.y)).collect();
+                        if actuels != attendus {
+                            // Étages perdus (réveil) : on les réécrit avec l'étage actif choisi.
+                            if self.device(pid).and_then(|d| d.set_dpi_stages(active, &stages, def.dpi_max)).is_err() {
+                                ok = false;
+                            }
+                        }
+                        // Sinon les étages sont toujours en place : seul l'étage actif a pu être
+                        // changé avec le bouton physique de la souris, on n'y touche pas.
+                    }
+                    Err(_) => ok = false,
+                }
+            }
+            if let Some(hz) = des.poll_hz {
+                match self.device(pid).and_then(|d| d.get_polling()) {
+                    Ok(v) if v == hz => {}
+                    _ => {
+                        if self.device(pid).and_then(|d| d.set_polling(hz)).is_err() {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            for b in &des.buttons {
+                let map = b.to_map();
+                match self.device(pid).and_then(|d| d.get_button_map(1, b.button, b.layer)) {
+                    Ok(got) if got.same_action(&map) => {}
+                    _ => {
+                        if self
+                            .device(pid)
+                            .and_then(|d| d.set_button_map(1, b.button, b.layer, &map))
+                            .is_err()
+                        {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            // Poignée peut-être morte (appareil encore endormi) : le prochain essai la rouvrira.
+            self.drop_handle(pid);
+        }
+        ok
+    }
+
+    /// Remet l'éclairage choisi sur un appareil : image du réactif logiciel (clavier), profil RGB
+    /// de jeu affiché, ou effet d'éclairage enregistré. Renvoie vrai si l'appareil a répondu.
+    fn remettre_eclairage(&mut self, pid: u16) -> bool {
+        let Some(def) = by_pid(pid) else { return true };
+        if !def.lighting {
+            return true;
+        }
+        if pid == devices::HUNTSMAN.pid {
+            // Clavier : un profil RGB affiché (jeu au premier plan ou choisi à la main) passe avant tout.
+            if let Some(name) = self.rgb_shown.clone() {
+                match self.rgb.profiles.iter().find(|p| p.name == name).cloned() {
+                    Some(p) => {
+                        if !self.apply_rgb_frame(&p) {
+                            return false;
+                        }
+                        // Le réactif, en veille sous le profil, redemandera une image complète.
+                        if let Some(active) = self.reactive.as_mut() {
+                            active.session.custom_sent = false;
+                            active.session.release_all();
+                        }
+                        return true;
+                    }
+                    // Profil supprimé entre-temps : on l'oublie et on remet le reste.
+                    None => {
+                        self.rgb_shown = None;
+                        self.rgb_manual = false;
+                    }
+                }
+            }
+            if let Some(active) = self.reactive.as_mut() {
+                if active.pid == pid {
+                    // L'image complète du réactif repart au prochain tour de la boucle, touches
+                    // tenues pendant la veille oubliées.
+                    active.session.custom_sent = false;
+                    active.session.release_all();
+                    active.last_tick = Instant::now().checked_sub(FRAME_INTERVAL).unwrap_or_else(Instant::now);
+                    return true;
+                }
+            }
+        }
+        self.restore_effect(pid)
     }
 
     /// Prévient l'interface que les réglages ou le compteur des piles d'une souris ont changé.
@@ -708,6 +1030,9 @@ impl Worker {
                     Ok(dev) => dev.set_dpi(x, y, def.dpi_max),
                     Err(e) => Err(e),
                 };
+                if result.is_ok() {
+                    self.noter_reglage(pid, |d| d.dpi = Some([x, y]));
+                }
                 self.after_write(pid, result, format!("DPI réglé sur {x}"));
             }
             Command::SetDpiStages { pid, active, stages } => {
@@ -716,6 +1041,9 @@ impl Worker {
                     Ok(dev) => dev.set_dpi_stages(active, &stages, def.dpi_max),
                     Err(e) => Err(e),
                 };
+                if result.is_ok() {
+                    self.noter_reglage(pid, |d| d.set_stages(active, &stages));
+                }
                 self.after_write(pid, result, "Étages DPI enregistrés".to_string());
             }
             Command::SetPolling { pid, hz } => {
@@ -723,6 +1051,9 @@ impl Worker {
                     Ok(dev) => dev.set_polling(hz),
                     Err(e) => Err(e),
                 };
+                if result.is_ok() {
+                    self.noter_reglage(pid, |d| d.poll_hz = Some(hz));
+                }
                 self.after_write(pid, result, format!("Taux de sondage : {hz} Hz"));
             }
             Command::SetEffect { pid, effect, rgb, speed } => {
@@ -752,6 +1083,9 @@ impl Worker {
                         }
                     }
                 }
+                if result.is_ok() {
+                    self.noter_reglage(pid, |d| d.set_effect(effect, rgb, speed));
+                }
                 self.after_write(pid, result, format!("Effet « {} » appliqué", effect.label()));
             }
             Command::SetButtonMap { pid, button, layer, map } => {
@@ -771,6 +1105,9 @@ impl Worker {
                     (_, 1) => "Action HyperShift enregistrée".to_string(),
                     _ => "Bouton enregistré".to_string(),
                 };
+                if result.is_ok() {
+                    self.noter_reglage(pid, |d| d.set_button(button, layer, &map));
+                }
                 self.after_write(pid, result, ok_text);
             }
             Command::SetBrightness { pid, value } => {
@@ -780,6 +1117,9 @@ impl Worker {
                     Err(e) => Err(e),
                 };
                 let pct = (value as u32 * 100 + 127) / 255;
+                if result.is_ok() {
+                    self.noter_reglage(pid, |d| d.brightness = Some(value));
+                }
                 self.after_write(pid, result, format!("Luminosité : {pct} %"));
             }
             Command::SetReactive { pid, on, restore, rgb, speed, tune } => {
@@ -787,6 +1127,9 @@ impl Worker {
                 if !on {
                     if self.reactive.is_some() {
                         self.stop_reactive(true);
+                        // L'effet d'éclairage restauré est celui que l'utilisateur avait choisi :
+                        // il est enregistré pour être remis après une veille.
+                        self.noter_reglage(pid, |d| d.set_effect(restore, rgb, speed));
                         // Un profil de jeu était peut-être affiché sous le réactif : il reprend le
                         // clavier tout de suite (sinon l'effet d'éclairage choisi revient).
                         self.check_game_profile();
@@ -820,6 +1163,7 @@ impl Worker {
                             session: Reactive::new(),
                             restore: (restore, rgb, speed),
                             last_tick: Instant::now(),
+                            echec_depuis: None,
                         });
                         let text = if self.rgb_shown.is_some() {
                             "Mode réactif logiciel activé : le profil du jeu reste affiché tant que vous êtes dans le jeu".to_string()
@@ -1113,15 +1457,21 @@ impl Worker {
         });
 
         let first_err = results.into_iter().find_map(|r| r.err());
-        match first_err {
+        let succes = match first_err {
             Some(e) => {
                 self.drop_handle(pid);
                 self.toast(false, format!("Profil « {} » : échec ({e})", profile.name));
+                false
             }
             None => {
                 let _ = profiles::set_last(pid, &profile.name);
                 self.toast(true, format!("Profil « {} » appliqué", profile.name));
+                true
             }
+        };
+        if succes {
+            // Réglages retenus pour être remis après une veille.
+            self.noter_reglage(pid, |d| d.appliquer_profil(&profile));
         }
         if self.handles.contains_key(&pid) || devices::discover(&enumerate_hid()).contains(&pid) {
             let state = self.read_device(pid, true);
@@ -1201,6 +1551,18 @@ impl Worker {
             }
         }
         if let Err(e) = result {
+            // Poignée peut-être morte (réveil après une veille, clavier qui se réinitialise) : on
+            // la jette et on retente avec une image complète pendant quelques secondes avant
+            // d'abandonner. Un simple réveil ne coupe donc plus le mode réactif.
+            self.drop_handle(pid);
+            if let Some(active) = self.reactive.as_mut() {
+                let depuis = *active.echec_depuis.get_or_insert_with(Instant::now);
+                if depuis.elapsed() < REACTIF_ECHEC_MAX {
+                    active.session.custom_sent = false;
+                    active.session.invalidate();
+                    return;
+                }
+            }
             // Interruption propre : on oublie la session et on remet l'effet précédent.
             if let Some(active) = self.reactive.take() {
                 if active.session.custom_sent {
@@ -1213,6 +1575,9 @@ impl Worker {
             self.toast(false, format!("Mode réactif interrompu : {e}"));
             self.finish_reactive(pid);
         } else {
+            if let Some(active) = self.reactive.as_mut() {
+                active.echec_depuis = None;
+            }
             // Aperçu en direct dans le schéma du clavier.
             self.emit(Event::ReactiveFrame(frame));
         }
@@ -1547,6 +1912,13 @@ fn norm_snap_scans(scans: &[u16]) -> Vec<u16> {
     out
 }
 
+/// Vrai si l'attente d'une commande a duré bien plus longtemps que demandé : l'ordinateur s'est
+/// endormi (ou hiberné) pendant celle-ci. `mono` est le temps mesuré par l'horloge monotone,
+/// `murale` celui de l'horloge murale ; l'une des deux au moins avance pendant la veille.
+fn veille_detectee(attente: Duration, mono: Duration, murale: Duration) -> bool {
+    mono >= attente + VEILLE_ECART || murale >= mono + VEILLE_ECART
+}
+
 /// Borne les réglages du réactif à des valeurs valides.
 fn norm_tune(t: ReactiveTune) -> ReactiveTune {
     ReactiveTune { speed: t.speed.clamp(1, 4), bloom: t.bloom.min(100), random: t.random, rgb: t.rgb }
@@ -1594,6 +1966,10 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                 hold: mousehold::load(),
                 hold_rx: reactive::take_hold_receiver(),
                 shown_present: None,
+                desired: desired::load(),
+                a_remettre: HashMap::new(),
+                prochain_essai: Instant::now(),
+                joignable: HashMap::new(),
             };
             // Les raccourcis d'appui long enregistrés sont actifs dès le démarrage (même sans fenêtre).
             let hold_cfg = worker.hold.clone();
@@ -1625,8 +2001,23 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                     timeout = timeout.min(worker.watch_interval.saturating_sub(worker.last_watch.elapsed()));
                 }
                 timeout = timeout.min(GAME_POLL.saturating_sub(worker.last_game.elapsed()));
+                if let Some(d) = worker.delai_reveil(Instant::now()) {
+                    // Réglages à remettre après un réveil : on se réveille à l'heure du prochain essai.
+                    timeout = timeout.min(d);
+                }
+                // Réveil après une veille : on mesure le temps réellement passé à attendre une
+                // commande. Une veille (ou une hibernation) se reconnaît à une attente bien plus
+                // longue que demandée, ou à l'horloge murale qui avance plus vite que l'horloge
+                // monotone (celle-ci peut s'arrêter pendant la veille selon la machine).
+                let attente = timeout.max(Duration::from_millis(5));
+                let t_monotone = Instant::now();
+                let t_murale = SystemTime::now();
+                let recu = cmd_rx.recv_timeout(attente);
+                if veille_detectee(attente, t_monotone.elapsed(), t_murale.elapsed().unwrap_or_default()) {
+                    worker.sur_reveil(Instant::now());
+                }
                 let mut quit = false;
-                match cmd_rx.recv_timeout(timeout.max(Duration::from_millis(5))) {
+                match recu {
                     Ok(cmd) => worker.handle(cmd),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
@@ -1667,6 +2058,8 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                 // Le profil RGB affiché (ou retiré) est annoncé à l'interface sans attendre la
                 // prochaine relecture complète : la carte Réactif et la carte Profils RGB le montrent.
                 worker.push_rgb_state();
+                // Réveil : remise des réglages en attente (un essai par appareil toutes les 400 ms).
+                worker.tick_reveil(Instant::now());
                 // Relecture complète (batterie, présence…) différée pendant le mode réactif.
                 if worker.reactive.is_none() && last_refresh.elapsed() >= AUTO_REFRESH {
                     worker.refresh();
@@ -1719,6 +2112,10 @@ mod rgb_tests {
             hold: HoldCfg::default(),
             hold_rx: None,
             shown_present: None,
+            desired: HashMap::new(),
+            a_remettre: HashMap::new(),
+            prochain_essai: Instant::now(),
+            joignable: HashMap::new(),
         };
         (w, rx)
     }
@@ -1732,6 +2129,7 @@ mod rgb_tests {
             session,
             restore: (Effect::Static, (0x44, 0xD6, 0x2C), 128),
             last_tick: Instant::now(),
+            echec_depuis: None,
         }
     }
 
@@ -1839,5 +2237,186 @@ mod batt_tests {
         assert_eq!(s.push(100, true), 100);
         // Valeurs bornées à 100.
         assert_eq!(s.push(250, true), 100);
+    }
+}
+
+#[cfg(test)]
+mod reveil_tests {
+    use super::*;
+
+    /// Worker sans matériel ni fichier (les essais ci-dessous n'écrivent rien sur le disque).
+    fn worker_vide() -> (Worker, Receiver<Event>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = Worker {
+            tx,
+            handles: HashMap::new(),
+            states: HashMap::new(),
+            reactive: None,
+            tune: ReactiveTune::default(),
+            snap_on: false,
+            snap_scans: Vec::new(),
+            snap_capture: None,
+            hook_rx: None,
+            macros: Vec::new(),
+            recording: None,
+            hotkey_down: false,
+            last_watch: Instant::now(),
+            watch_interval: DPI_WATCH,
+            batt_smooth: HashMap::new(),
+            batt_alert: HashMap::new(),
+            last_effect: HashMap::new(),
+            piles: PileBook::default(),
+            piles_dirty: false,
+            last_piles_tick: Instant::now(),
+            last_piles_save: Instant::now(),
+            rgb: RgbFile::default(),
+            rgb_shown: None,
+            rgb_manual: false,
+            rgb_muted: false,
+            rgb_target: None,
+            last_game: Instant::now(),
+            hold: HoldCfg::default(),
+            hold_rx: None,
+            shown_present: None,
+            desired: HashMap::new(),
+            a_remettre: HashMap::new(),
+            prochain_essai: Instant::now(),
+            joignable: HashMap::new(),
+        };
+        (w, rx)
+    }
+
+    /// Appareil fictif (PID 7777, jamais branché) : les essais ne touchent aucun vrai matériel.
+    fn appareil_fictif() -> u16 {
+        let def = DeviceDef {
+            pid: 0x7777,
+            name: "Razer fictif",
+            kind: DeviceKind::Other,
+            wait_ms: 1,
+            tx: 0x1F,
+            led: 0,
+            dpi_max: 0,
+            battery: false,
+            dpi: false,
+            lighting: true,
+            polling: false,
+            normal_mode: false,
+        };
+        devices::register(def);
+        def.pid
+    }
+
+    #[test]
+    fn une_attente_bien_plus_longue_que_prevue_signale_une_veille() {
+        let attente = Duration::from_millis(700);
+        // Attente normale, même un peu en retard : rien.
+        assert!(!veille_detectee(attente, Duration::from_millis(705), Duration::from_millis(706)));
+        assert!(!veille_detectee(attente, Duration::from_millis(2500), Duration::from_millis(2500)));
+        // Horloge monotone qui avance pendant la veille : 10 minutes d'attente pour 700 ms demandées.
+        assert!(veille_detectee(attente, Duration::from_secs(600), Duration::from_secs(600)));
+        // Horloge monotone arrêtée pendant la veille, horloge murale qui avance : même conclusion.
+        assert!(veille_detectee(attente, Duration::from_millis(700), Duration::from_secs(600)));
+        // Même court réveil entre deux images du réactif (40 ms demandées).
+        assert!(veille_detectee(Duration::from_millis(40), Duration::from_millis(40), Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn un_appareil_qui_repond_de_nouveau_programme_la_remise_des_reglages() {
+        let (mut w, _rx) = worker_vide();
+        let t = Instant::now();
+        // Premier contact : rien à programmer.
+        w.note_joignable(0x00B9, true, t);
+        assert!(w.a_remettre.is_empty());
+        // Dialogue normal : rien non plus.
+        w.note_joignable(0x00B9, true, t);
+        assert!(w.a_remettre.is_empty());
+        // Souris endormie (lecture impossible) : rien tout de suite…
+        w.note_joignable(0x00B9, false, t);
+        assert!(w.a_remettre.is_empty(), "un appareil qui s'endort ne déclenche rien");
+        // … puis elle répond de nouveau : ses réglages sont programmés, pour elle seule.
+        w.note_joignable(0x00B9, true, t);
+        assert!(w.a_remettre.contains_key(&0x00B9));
+        assert!(!w.a_remettre.contains_key(&0x0257));
+        // La date limite est repoussée à chaque nouveau retour de l'appareil.
+        let d1 = w.a_remettre[&0x00B9];
+        w.note_joignable(0x00B9, false, t);
+        w.note_joignable(0x00B9, true, t + Duration::from_secs(1));
+        assert!(w.a_remettre[&0x00B9] > d1);
+    }
+
+    #[test]
+    fn le_reveil_programme_tous_les_appareils_et_relance_le_reactif() {
+        let (mut w, _rx) = worker_vide();
+        let mut session = Reactive::new();
+        session.custom_sent = true;
+        w.reactive = Some(ActiveReactive {
+            pid: devices::HUNTSMAN.pid,
+            session,
+            restore: (Effect::Static, (0x44, 0xD6, 0x2C), 128),
+            last_tick: Instant::now(),
+            echec_depuis: None,
+        });
+        let t = Instant::now();
+        assert!(!w.delai_reveil(t - Duration::from_millis(1)).is_some());
+        w.sur_reveil(t);
+        // Le clavier et la souris sont programmés, même sans réglage enregistré : c'est le retour
+        // de chaque appareil qui décidera s'il y a quelque chose à remettre.
+        assert!(w.a_remettre.contains_key(&devices::HUNTSMAN.pid));
+        assert!(w.a_remettre.contains_key(&devices::BASILISK.pid));
+        assert!(w.delai_reveil(t).is_some());
+        // Le clavier en mode réactif redemandera tout de suite une image complète.
+        let active = w.reactive.as_ref().unwrap();
+        assert!(!active.session.custom_sent);
+        assert!(active.session.full_frame_pending());
+        assert!(active.last_tick <= t, "l'image suivante part sans attendre");
+    }
+
+    #[test]
+    fn un_appareil_muet_reste_en_attente_puis_est_abandonne_sans_message() {
+        let (mut w, rx) = worker_vide();
+        let pid = appareil_fictif();
+        let t = Instant::now();
+        // Un réglage enregistré pour cet appareil, déclaré présent mais il ne répond pas.
+        w.desired.entry(pid).or_default().brightness = Some(128);
+        let mut st = DeviceState::initial(by_pid(pid).unwrap());
+        st.connected = true;
+        w.states.insert(pid, st);
+        w.remettre_plus_tard(pid, t);
+        w.prochain_essai = t;
+        // Premier essai : pas de réponse, l'appareil reste en attente.
+        w.tick_reveil(t);
+        assert!(w.a_remettre.contains_key(&pid));
+        // Essai trop rapproché : ignoré (on ne martèle pas un appareil qui dort).
+        let apres_premier = w.prochain_essai;
+        w.tick_reveil(t + Duration::from_millis(10));
+        assert_eq!(w.prochain_essai, apres_premier);
+        // Date limite dépassée : on abandonne, sans aucun message d'échec à l'écran.
+        w.tick_reveil(t + REVEIL_FENETRE + Duration::from_secs(1));
+        assert!(w.a_remettre.is_empty());
+        assert!(!rx.try_iter().any(|e| matches!(e, Event::Toast { .. })), "aucun toast pendant la remise silencieuse");
+    }
+
+    #[test]
+    fn un_appareil_absent_ne_bloque_pas_les_autres_et_rien_ne_est_tente_sans_reglage() {
+        let (mut w, _rx) = worker_vide();
+        let pid = appareil_fictif();
+        let t = Instant::now();
+        w.remettre_plus_tard(pid, t);
+        // Appareil absent (connected faux) : on attend son retour, sans essai inutile.
+        w.prochain_essai = t;
+        w.tick_reveil(t);
+        assert!(w.a_remettre.contains_key(&pid));
+        assert_eq!(w.prochain_essai, t + REVEIL_ESSAI);
+        // À la fin de la fenêtre, il est oublié ; son retour éventuel le remettra en attente.
+        w.tick_reveil(t + REVEIL_FENETRE + Duration::from_secs(1));
+        assert!(w.a_remettre.is_empty());
+        // Appareil présent mais aucun réglage enregistré : rien à faire, il est soldé tout de suite.
+        let mut st = DeviceState::initial(by_pid(pid).unwrap());
+        st.connected = true;
+        w.states.insert(pid, st);
+        w.remettre_plus_tard(pid, t);
+        w.prochain_essai = t;
+        w.tick_reveil(t);
+        assert!(w.a_remettre.is_empty());
     }
 }

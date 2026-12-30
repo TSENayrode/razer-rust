@@ -6,6 +6,7 @@
 //! `razer-rust --probe` : diagnostic en lecture seule dans la console (aucune fenêtre).
 
 mod app;
+mod desired;
 mod devices;
 mod hid;
 mod layout;

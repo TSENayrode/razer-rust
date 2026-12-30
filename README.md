@@ -18,6 +18,7 @@
 | **Macros** | Enregistrement d'une suite de touches avec ses délais, lecture fidèle depuis l'application ou par un **raccourci global F6–F12** |
 | **Produits Razer détectés** | Tout autre produit Razer branché est reconnu automatiquement et listé avec un **schéma vectoriel générique** |
 | **Profils** | Enregistrement des réglages complets de chaque appareil, application en un clic, ré-application automatique du dernier profil au démarrage |
+| **Veille et réveil** | Un ordinateur qui sort de veille (ou d'hibernation), une souris sans fil qui se rendort puis répond de nouveau : les réglages appliqués à chaque appareil (éclairage, luminosité, DPI et étages, taux de sondage, boutons) sont **remis automatiquement en quelques secondes**, sans rien rouvrir ni cliquer (voir « Vos données » ci-dessous) |
 | **Arrière-plan** | La croix de la fenêtre **détruit toute l'interface** (fenêtre, moteur graphique, textures) et Razer-Rust continue seul près de l'horloge, sans processeur ni mémoire gaspillés : réactif, Snap Tap, macros et profils RGB par jeu restent actifs ; clic sur l'icône pour rouvrir, clic droit pour quitter |
 | **Mises à jour** | Vérification automatique au démarrage (et à tout moment depuis la barre latérale), installation en un clic depuis l'application |
 
@@ -166,9 +167,23 @@ Variables d'environnement (les noms `RAZER_LITE_*` sont conservés pour la compa
 | Macros | `%APPDATA%\RazerRust\macros.json` |
 | Calculateur de piles (réglages et temps d'utilisation) | `%APPDATA%\RazerRust\piles.json` |
 | Profils RGB par jeu | `%APPDATA%\RazerRust\rgb_profiles.json` |
+| Réglages souhaités de chaque appareil (pour les remettre après une veille) | `%APPDATA%\RazerRust\settings.json` |
 | Fichier de mise à jour téléchargé | `%LOCALAPPDATA%\RazerRust\updates` |
 
-Au tout premier lancement, si `%APPDATA%\RazerRust` n'existe pas encore, le dossier de l'ancien nom (`%APPDATA%\RazerLite`) est repris automatiquement une seule fois. Les réglages matériels (DPI, éclairage, boutons, réactif, Snap Tap) restent dans l'appareil ; seuls les profils, les macros, le compteur des piles et les profils RGB par jeu sont enregistrés par Razer-Rust.
+Au tout premier lancement, si `%APPDATA%\RazerRust` n'existe pas encore, le dossier de l'ancien nom (`%APPDATA%\RazerLite`) est repris automatiquement une seule fois. Les réglages matériels (DPI, éclairage, boutons, réactif, Snap Tap) restent dans l'appareil ; Razer-Rust enregistre les profils, les macros, le compteur des piles, les profils RGB par jeu, et les derniers réglages appliqués à chaque appareil dans `settings.json`.
+
+### Remise automatique après une veille
+
+Quand l'ordinateur s'endort, la souris et le clavier peuvent perdre une partie de leurs réglages (éclairage, sensibilité, luminosité…). Au réveil, Razer-Rust le remarque tout seul et les remet sans aucune action :
+
+- il **détecte la veille** parce que l'attente de sa boucle interne a duré bien plus longtemps que prévu (moins d'une seconde après le réveil) ;
+- chaque appareil qui **répond de nouveau** (le clavier, puis la souris sans fil dès qu'elle se rallume, quelques secondes plus tard) est remis à jour : éclairage choisi, luminosité, DPI et étages, taux de sondage, boutons ;
+- seuls les réglages qui ont **changé sur l'appareil** sont réécrits : si la souris a gardé sa sensibilité, rien n'est touché ; un étage DPI choisi avec le bouton physique de la souris est respecté ;
+- les essais sont silencieux (aucun message à l'écran) et espacés de 400 ms, pendant au plus 25 secondes après le réveil ou le retour de l'appareil ; un appareil encore endormi n'est jamais martelé ;
+- le **mode réactif** du clavier ne s'interrompt plus au réveil : les touches restées enfoncées pendant la veille sont oubliées, une image complète est renvoyée, et une écriture qui échoue est retentée avec une poignée neuve pendant quelques secondes ;
+- au tout premier contact avec un appareil qui n'a encore aucun réglage enregistré (installation neuve ou mise à jour), Razer-Rust **reprend son état actuel** (luminosité, DPI, étages, sondage, boutons) pour pouvoir le remettre tel quel dès la première veille. L'effet d'éclairage n'étant pas lisible sur ces appareils, il n'est enregistré qu'à partir du moment où vous en appliquez un depuis Razer-Rust.
+
+Rien n'est imposé au démarrage de l'application : la remise n'a lieu qu'après une veille de l'ordinateur ou le retour d'un appareil qui avait cessé de répondre.
 
 ## Icône
 
