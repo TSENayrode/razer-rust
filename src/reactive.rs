@@ -290,6 +290,7 @@ mod hook {
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
@@ -301,6 +302,28 @@ mod hook {
         PM_NOREMOVE, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    /// Périphériques « raw input » à retirer : le clavier (page générique, usage clavier) et la
+    /// souris (page générique, usage souris). Windows exige RIDEV_REMOVE avec aucune fenêtre cible.
+    fn raw_input_to_remove() -> [RAWINPUTDEVICE; 2] {
+        let dev = |us: u16| RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: us, dwFlags: RIDEV_REMOVE, hwndTarget: ptr::null_mut() };
+        [dev(0x06), dev(0x02)]
+    }
+
+    /// Retire l'enregistrement « raw input » clavier et souris du processus.
+    ///
+    /// La bibliothèque de fenêtres (winit, via eframe) demande le raw input pour le clavier et la
+    /// souris à la création de sa boucle d'événements. Or Windows cesse d'appeler les crochets
+    /// clavier de bas niveau (WH_KEYBOARD_LL) — le nôtre comme celui des autres applications —
+    /// tant qu'une fenêtre du processus qui a demandé le raw input est au premier plan. Sans ce
+    /// retrait, le réactif, Snap Tap et les raccourcis de macro ne reçoivent plus aucune touche
+    /// quand la fenêtre de Razer-Rust est active.
+    pub fn release_raw_input() {
+        let devices = raw_input_to_remove();
+        unsafe {
+            RegisterRawInputDevices(devices.as_ptr(), devices.len() as u32, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+    }
 
     /// Fabrique et injecte un événement clavier (code scan uniquement, comme un vrai clavier).
     pub fn inject(scan: u16, extended: bool, down: bool) {
@@ -925,6 +948,18 @@ mod hook {
             assert_eq!(hold_on_down(3, t0).1, Some(MAX_THRESHOLD_MS as u32));
             assert_eq!(hold_on_up(3, t0 + Duration::from_millis(MAX_THRESHOLD_MS as u64 - 1)), HoldFlow::Replay);
         }
+
+        /// Le retrait du raw input vise bien le clavier et la souris, sans fenêtre cible.
+        #[test]
+        fn retrait_raw_input_vise_clavier_et_souris() {
+            let d = raw_input_to_remove();
+            assert_eq!((d[0].usUsagePage, d[0].usUsage), (0x01, 0x06));
+            assert_eq!((d[1].usUsagePage, d[1].usUsage), (0x01, 0x02));
+            for dev in d {
+                assert_eq!(dev.dwFlags, RIDEV_REMOVE);
+                assert!(dev.hwndTarget.is_null());
+            }
+        }
     }
 }
 
@@ -934,6 +969,14 @@ pub fn start_hook() {
         #[cfg(windows)]
         hook::start();
     });
+}
+
+/// Retire l'enregistrement « raw input » clavier et souris posé par la bibliothèque de fenêtres
+/// (winit) : sans cela, Windows n'appelle plus aucun crochet clavier de bas niveau tant que la
+/// fenêtre de Razer-Rust est au premier plan (voir `hook::release_raw_input`). Sans effet hors Windows.
+pub fn release_raw_input() {
+    #[cfg(windows)]
+    hook::release_raw_input();
 }
 
 /// Récupère le flux d'appuis (un seul propriétaire : le thread de fond).

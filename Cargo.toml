@@ -1,6 +1,6 @@
 [package]
 name = "razer-rust"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2024"
 description = "Razer-Rust : contrôle léger des périphériques Razer, sans Synapse"
 
@@ -24,6 +24,7 @@ windows-sys = { version = "0.101.0", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Input",
 ] }
 
 [profile.release]

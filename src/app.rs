@@ -1768,6 +1768,12 @@ impl eframe::App for App {
     /// On y suit l'icône près de l'horloge (fermeture définitive demandée, retour au premier plan)
     /// et la vérification de mise à jour.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // La bibliothèque de fenêtres demande le « raw input » clavier et souris en créant sa
+        // boucle d'événements ; on le retire une fois pour toutes, sinon Windows n'appelle plus
+        // aucun crochet clavier de bas niveau tant que la fenêtre de Razer-Rust est au premier plan
+        // (réactif, Snap Tap, raccourcis de macro et appui long resteraient muets à l'écran).
+        static RAW_INPUT_RELEASED: std::sync::Once = std::sync::Once::new();
+        RAW_INPUT_RELEASED.call_once(crate::reactive::release_raw_input);
         self.tray_events(ctx);
         self.poll_update(ctx);
     }
