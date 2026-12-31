@@ -656,10 +656,12 @@ impl Worker {
         }
     }
 
-    /// L'ordinateur sort de veille (ou d'hibernation) : on programme la remise des réglages de tous
-    /// les appareils connus, présents ou non (un appareil USB met parfois quelques secondes à
-    /// revenir), et le clavier en mode réactif renverra tout de suite une image complète.
-    fn sur_reveil(&mut self, now: Instant) {
+    /// Programme la remise des réglages de tous les appareils connus, présents ou non (un appareil
+    /// USB met parfois quelques secondes à revenir) : au démarrage de l'application, après un arrêt
+    /// complet de l'ordinateur (la souris et le clavier repartent alors sur leur éclairage
+    /// d'usine), comme au sortir d'une veille ou d'une hibernation. Le clavier en mode réactif
+    /// renverra tout de suite une image complète.
+    fn programmer_remise_totale(&mut self, now: Instant) {
         let mut pids: Vec<u16> = devices::all().into_iter().map(|d| d.pid).collect();
         for &pid in self.desired.keys().chain(self.states.keys()) {
             if !pids.contains(&pid) {
@@ -2064,6 +2066,11 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
             worker.apply_mouse_hold(hold_cfg);
             worker.emit(Event::Macros(worker.macros.clone()));
             worker.refresh();
+            // Au démarrage aussi, comme au sortir d'une veille : les réglages enregistrés sont
+            // programmés pour être remis. Après un arrêt complet de l'ordinateur, c'est surtout
+            // l'éclairage qui est perdu (le RGB n'est pas gardé par l'appareil quand il est
+            // éteint) ; les autres réglages ne sont réécrits que s'ils ont changé sur l'appareil.
+            worker.programmer_remise_totale(Instant::now());
             let mut last_refresh = Instant::now();
             loop {
                 let reactive_on = worker.reactive.is_some();
@@ -2102,7 +2109,7 @@ pub fn spawn(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) {
                 let t_murale = SystemTime::now();
                 let recu = cmd_rx.recv_timeout(attente);
                 if veille_detectee(attente, t_monotone.elapsed(), t_murale.elapsed().unwrap_or_default()) {
-                    worker.sur_reveil(Instant::now());
+                    worker.programmer_remise_totale(Instant::now());
                 }
                 let mut quit = false;
                 match recu {
@@ -2433,7 +2440,7 @@ mod reveil_tests {
     }
 
     #[test]
-    fn le_reveil_programme_tous_les_appareils_et_relance_le_reactif() {
+    fn la_remise_totale_programme_tous_les_appareils_et_relance_le_reactif() {
         let (mut w, _rx) = worker_vide();
         let mut session = Reactive::new();
         session.custom_sent = true;
@@ -2446,7 +2453,7 @@ mod reveil_tests {
         });
         let t = Instant::now();
         assert!(!w.delai_reveil(t - Duration::from_millis(1)).is_some());
-        w.sur_reveil(t);
+        w.programmer_remise_totale(t);
         // Le clavier et la souris sont programmés, même sans réglage enregistré : c'est le retour
         // de chaque appareil qui décidera s'il y a quelque chose à remettre.
         assert!(w.a_remettre.contains_key(&devices::HUNTSMAN.pid));
@@ -2457,6 +2464,24 @@ mod reveil_tests {
         assert!(!active.session.custom_sent);
         assert!(active.session.full_frame_pending());
         assert!(active.last_tick <= t, "l'image suivante part sans attendre");
+    }
+
+    #[test]
+    fn le_demarrage_programme_la_remise_des_reglages_enregistres() {
+        let (mut w, _rx) = worker_vide();
+        let t = Instant::now();
+        // Réglages relus de settings.json au lancement : éclairage vert fixe sur les deux appareils.
+        w.desired.entry(devices::BASILISK.pid).or_default().set_effect(Effect::Static, (0x44, 0xD6, 0x2C), 2);
+        w.desired.entry(devices::HUNTSMAN.pid).or_default().set_effect(Effect::Static, (0x44, 0xD6, 0x2C), 2);
+        // Aucun appareil n'a encore été interrogé (joignable vide) : sans programmation explicite,
+        // le premier contact — normal — ne déclencherait aucune remise.
+        assert!(w.joignable.is_empty());
+        assert!(w.a_remettre.is_empty());
+        w.programmer_remise_totale(t);
+        for pid in [devices::BASILISK.pid, devices::HUNTSMAN.pid] {
+            assert_eq!(w.a_remettre.get(&pid), Some(&(t + REVEIL_FENETRE)), "PID {pid:04x} programmé");
+        }
+        assert!(w.delai_reveil(t).is_some(), "la boucle se réveille pour appliquer la remise");
     }
 
     #[test]

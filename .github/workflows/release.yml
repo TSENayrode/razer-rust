@@ -13,7 +13,7 @@ on:
       version:
         description: "Version à publier (ex. 0.5.1)"
         required: true
-        default: "0.7.7"
+        default: "0.7.8"
 
 permissions:
   contents: write
@@ -107,6 +107,9 @@ jobs:
             ## Razer-Rust v${{ steps.ver.outputs.version }}
 
             Contrôle léger de vos périphériques Razer (Huntsman Mini, Basilisk V3 X HyperSpeed et tout autre produit Razer détecté), sans Synapse.
+
+            ### Nouveautés de la v0.7.8
+            - **L'éclairage RGB revient aussi après un arrêt complet de l'ordinateur** : quand le PC est éteint puis rallumé, le clavier et la souris repartent sur leur éclairage d'usine (le RGB n'est pas conservé hors tension), alors que le DPI, les étages, le sondage et les boutons restent dans l'appareil. Razer-Rust remet maintenant les réglages enregistrés (`settings.json`) dès le démarrage de l'application, comme il le faisait déjà au sortir d'une veille : l'effet d'éclairage choisi (par exemple le vert fixe par défaut ou le mode « Réactif ») revient sur le clavier et la souris dès qu'ils répondent, sans rien rouvrir ni cliquer. Seuls les réglages qui ont changé sur l'appareil sont réécrits ; un étage DPI choisi avec le bouton physique de la souris reste respecté et un éclairage jamais choisi dans Razer-Rust n'est pas imposé. Les essais restent silencieux, espacés de 400 ms et limités à 25 secondes ; la remise reprend si un appareil répond plus tard.
 
             ### Nouveautés de la v0.7.7
             - **Sauvegarde : exporter et importer toutes ses données** : nouvelle page « Sauvegarde » dans la barre latérale (sous « Macros »). « Exporter mes réglages… » rassemble dans un seul fichier `.json` tout ce que Razer-Rust enregistre sur cet ordinateur : profils de réglages des appareils, réglages remis après une veille (`settings.json`), calculateur de piles des souris (`piles.json`), raccourcis d'appui long (`mouse_hold.json`), profils RGB par jeu (`rgb_profiles.json`) et macros (`macros.json`). Copiez ce fichier sur un autre ordinateur (clé USB, dossier partagé, cloud…) puis cliquez sur « Importer une sauvegarde… » dans la même page.

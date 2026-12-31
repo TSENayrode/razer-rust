@@ -19,7 +19,7 @@
 | **Sauvegarde** | Export de **toutes les données** de Razer-Rust dans **un seul fichier** `.json` (profils des appareils, réglages remis après une veille, calculateur de piles, appui long, profils RGB par jeu, macros) puis import sur un autre ordinateur, avec aperçu et confirmation avant de remplacer quoi que ce soit |
 | **Produits Razer détectés** | Tout autre produit Razer branché est reconnu automatiquement et listé avec un **schéma vectoriel générique** |
 | **Profils** | Enregistrement des réglages complets de chaque appareil, application en un clic, ré-application automatique du dernier profil au démarrage |
-| **Veille et réveil** | Un ordinateur qui sort de veille (ou d'hibernation), une souris sans fil qui se rendort puis répond de nouveau : les réglages appliqués à chaque appareil (éclairage, luminosité, DPI et étages, taux de sondage, boutons) sont **remis automatiquement en quelques secondes**, sans rien rouvrir ni cliquer (voir « Vos données » ci-dessous) |
+| **Veille, réveil et démarrage** | Un ordinateur qui sort de veille (ou d'hibernation), qui vient d'être complètement éteint puis rallumé, une souris sans fil qui se rendort puis répond de nouveau : les réglages appliqués à chaque appareil (éclairage, luminosité, DPI et étages, taux de sondage, boutons) sont **remis automatiquement en quelques secondes**, sans rien rouvrir ni cliquer. L'éclairage RGB, oublié par le clavier et la souris quand ils sont hors tension, revient ainsi à chaque allumage (voir « Vos données » ci-dessous) |
 | **Arrière-plan** | La croix de la fenêtre **détruit toute l'interface** (fenêtre, moteur graphique, textures) et Razer-Rust continue seul près de l'horloge, sans processeur ni mémoire gaspillés : réactif, Snap Tap, macros et profils RGB par jeu restent actifs ; clic sur l'icône pour rouvrir, clic droit pour quitter |
 | **Mises à jour** | Vérification automatique au démarrage (et à tout moment depuis la barre latérale), installation en un clic depuis l'application |
 
@@ -169,7 +169,7 @@ Variables d'environnement (les noms `RAZER_LITE_*` sont conservés pour la compa
 | Calculateur de piles (réglages et temps d'utilisation) | `%APPDATA%\RazerRust\piles.json` |
 | Profils RGB par jeu | `%APPDATA%\RazerRust\rgb_profiles.json` |
 | Raccourcis sur appui long de la souris | `%APPDATA%\RazerRust\mouse_hold.json` |
-| Réglages souhaités de chaque appareil (pour les remettre après une veille) | `%APPDATA%\RazerRust\settings.json` |
+| Réglages souhaités de chaque appareil (remis au démarrage et après une veille) | `%APPDATA%\RazerRust\settings.json` |
 | Fichier de mise à jour téléchargé | `%LOCALAPPDATA%\RazerRust\updates` |
 
 Au tout premier lancement, si `%APPDATA%\RazerRust` n'existe pas encore, le dossier de l'ancien nom (`%APPDATA%\RazerLite`) est repris automatiquement une seule fois. Les réglages matériels (DPI, éclairage, boutons, réactif, Snap Tap) restent dans l'appareil ; Razer-Rust enregistre les profils, les macros, le compteur des piles, les profils RGB par jeu, et les derniers réglages appliqués à chaque appareil dans `settings.json`. Pour tout emporter sur un autre ordinateur en une seule fois, utilisez la page **Sauvegarde** (voir ci-dessous).
@@ -182,7 +182,7 @@ La page **Sauvegarde** (barre latérale, sous « Macros ») rassemble dans **un 
 - **Transférer le fichier** : copiez-le sur une clé USB, un dossier partagé ou un espace cloud, puis sur l'autre ordinateur ouvrez Razer-Rust, page **Sauvegarde**, et cliquez sur **Importer une sauvegarde…**.
 - **Importer une sauvegarde…** : le fichier choisi est d'abord **entièrement vérifié** (application, format, contenu de chaque catégorie, taille maximale de 4 Mo). S'il est abîmé, modifié ou étranger à Razer-Rust, il est refusé sans rien toucher. S'il est valide, un **aperçu** de son contenu s'affiche et rien n'est remplacé avant votre clic sur **Importer**.
 - **Ce qui est remplacé** : chaque catégorie présente dans la sauvegarde **remplace entièrement** la même catégorie sur cet ordinateur (par exemple, les profils d'un appareil présents dans la sauvegarde remplacent tous ceux de cet appareil) ; ce qui n'est pas dans la sauvegarde n'est pas modifié. Les macros, les profils RGB par jeu, les piles et l'appui long sont rechargés immédiatement ; les profils sont disponibles tout de suite dans la page de chaque appareil.
-- **Aucun réglage matériel n'est envoyé aux appareils au moment de l'import** : les réglages importés (réglages remis après une veille) s'appliqueront au prochain réveil de l'ordinateur ou quand vous appliquerez un profil. Le fichier de sauvegarde est du JSON lisible ; il ne contient que les réglages Razer-Rust, aucun mot de passe ni aucune donnée personnelle.
+- **Aucun réglage matériel n'est envoyé aux appareils au moment de l'import** : les réglages importés (réglages remis au démarrage et après une veille) s'appliqueront au prochain démarrage de l'application (ou réveil de l'ordinateur) ou quand vous appliquerez un profil. Le fichier de sauvegarde est du JSON lisible ; il ne contient que les réglages Razer-Rust, aucun mot de passe ni aucune donnée personnelle.
 
 Le fichier a cette forme :
 
@@ -203,18 +203,17 @@ Le fichier a cette forme :
 }
 ```
 
-### Remise automatique après une veille
+### Remise automatique au démarrage et après une veille
 
-Quand l'ordinateur s'endort, la souris et le clavier peuvent perdre une partie de leurs réglages (éclairage, sensibilité, luminosité…). Au réveil, Razer-Rust le remarque tout seul et les remet sans aucune action :
+Quand l'ordinateur s'endort, **ou quand il est complètement éteint puis rallumé**, la souris et le clavier peuvent perdre une partie de leurs réglages. En pratique, ils gardent eux-mêmes leur DPI, leurs étages, leur taux de sondage et leurs boutons ; **l'éclairage (RGB), lui, n'est pas conservé quand ils sont hors tension** et revient à celui d'usine. Razer-Rust remet alors les réglages enregistrés tout seul, sans aucune action :
 
-- il **détecte la veille** parce que l'attente de sa boucle interne a duré bien plus longtemps que prévu (moins d'une seconde après le réveil) ;
+- **au démarrage de l'application**, en particulier après un arrêt complet de Windows : les réglages enregistrés dans `settings.json` sont programmés tout de suite, et l'éclairage choisi dans Razer-Rust (vert fixe par défaut, autre effet ou couleur) revient sur le clavier et la souris dès qu'ils répondent ;
+- après une veille : Razer-Rust **détecte la veille** parce que l'attente de sa boucle interne a duré bien plus longtemps que prévu (moins d'une seconde après le réveil) ;
 - chaque appareil qui **répond de nouveau** (le clavier, puis la souris sans fil dès qu'elle se rallume, quelques secondes plus tard) est remis à jour : éclairage choisi, luminosité, DPI et étages, taux de sondage, boutons ;
-- seuls les réglages qui ont **changé sur l'appareil** sont réécrits : si la souris a gardé sa sensibilité, rien n'est touché ; un étage DPI choisi avec le bouton physique de la souris est respecté ;
-- les essais sont silencieux (aucun message à l'écran) et espacés de 400 ms, pendant au plus 25 secondes après le réveil ou le retour de l'appareil ; un appareil encore endormi n'est jamais martelé ;
+- seuls les réglages qui ont **changé sur l'appareil** sont réécrits : si la souris a gardé sa sensibilité, rien n'est touché ; un étage DPI choisi avec le bouton physique de la souris est respecté ; l'éclairage, illisible sur ces appareils, est toujours renvoyé ;
+- les essais sont silencieux (aucun message à l'écran) et espacés de 400 ms, pendant au plus 25 secondes après le démarrage, le réveil ou le retour de l'appareil ; un appareil encore endormi n'est jamais martelé ;
 - le **mode réactif** du clavier ne s'interrompt plus au réveil : les touches restées enfoncées pendant la veille sont oubliées, une image complète est renvoyée, et une écriture qui échoue est retentée avec une poignée neuve pendant quelques secondes ;
-- au tout premier contact avec un appareil qui n'a encore aucun réglage enregistré (installation neuve ou mise à jour), Razer-Rust **reprend son état actuel** (luminosité, DPI, étages, sondage, boutons) pour pouvoir le remettre tel quel dès la première veille. L'effet d'éclairage n'étant pas lisible sur ces appareils, il n'est enregistré qu'à partir du moment où vous en appliquez un depuis Razer-Rust.
-
-Rien n'est imposé au démarrage de l'application : la remise n'a lieu qu'après une veille de l'ordinateur ou le retour d'un appareil qui avait cessé de répondre.
+- au tout premier contact avec un appareil qui n'a encore aucun réglage enregistré (installation neuve ou mise à jour), Razer-Rust **reprend son état actuel** (luminosité, DPI, étages, sondage, boutons) pour pouvoir le remettre tel quel dès la première veille. L'effet d'éclairage n'étant pas lisible sur ces appareils, il n'est enregistré qu'à partir du moment où vous en appliquez un depuis Razer-Rust : un réglage jamais choisi dans Razer-Rust n'est donc jamais imposé.
 
 ## Icône
 

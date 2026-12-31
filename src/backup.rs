@@ -1,5 +1,5 @@
 //! Sauvegarde de toutes les données de Razer-Rust dans un seul fichier, transférable d'un
-//! ordinateur à l'autre : profils de réglages des appareils, réglages remis après une veille
+//! ordinateur à l'autre : profils de réglages des appareils, réglages remis au démarrage et après une veille
 //! (settings.json), calculateur de piles des souris, raccourcis d'appui long, profils RGB par jeu
 //! et macros.
 //!
@@ -80,7 +80,7 @@ pub struct Contenu {
     pub profils_rgb: usize,
     /// Piles configurées, par souris : (PID, capacité en mAh).
     pub piles: Vec<(u16, u32)>,
-    /// Nombre d'appareils dont les réglages (remis après une veille) sont enregistrés.
+    /// Nombre d'appareils dont les réglages (remis au démarrage et après une veille) sont enregistrés.
     pub reglages: usize,
     /// Nombre de raccourcis d'appui long de la souris.
     pub appui_long: usize,
@@ -126,7 +126,7 @@ impl Contenu {
         }
         if self.reglages > 0 {
             lignes.push(format!(
-                "Réglages remis après une veille : {} appareil{}",
+                "Réglages remis au démarrage et après une veille : {} appareil{}",
                 self.reglages,
                 pluriel(self.reglages)
             ));

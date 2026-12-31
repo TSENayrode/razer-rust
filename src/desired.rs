@@ -1,6 +1,6 @@
 //! Réglages appliqués à chaque appareil, conservés sur disque (`%APPDATA%\RazerRust\settings.json`)
-//! pour être remis tels quels quand l'ordinateur sort de veille, ou quand un appareil se rendort
-//! puis se réveille (souris sans fil, clavier rebranché…).
+//! pour être remis tels quels au démarrage de l'application, quand l'ordinateur sort de veille, ou
+//! quand un appareil se rendort puis se réveille (souris sans fil, clavier rebranché…).
 //!
 //! Un réglage n'est noté qu'après avoir été accepté par l'appareil : ce fichier décrit donc ce que
 //! l'utilisateur a réellement choisi, pas ce qu'il a essayé d'appliquer.

@@ -4523,7 +4523,7 @@ impl App {
                 section_label(ui, "EXPORTER MES RÉGLAGES");
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Rassemble dans un seul fichier tout ce que Razer-Rust enregistre sur cet ordinateur : profils de réglages des appareils, réglages remis après une veille, calculateur de piles des souris, raccourcis d'appui long, profils RGB par jeu et macros. Copiez ensuite ce fichier sur l'autre ordinateur (clé USB, dossier partagé, cloud…) et importez-le depuis la page Sauvegarde.")
+                    RichText::new("Rassemble dans un seul fichier tout ce que Razer-Rust enregistre sur cet ordinateur : profils de réglages des appareils, réglages remis au démarrage et après une veille, calculateur de piles des souris, raccourcis d'appui long, profils RGB par jeu et macros. Copiez ensuite ce fichier sur l'autre ordinateur (clé USB, dossier partagé, cloud…) et importez-le depuis la page Sauvegarde.")
                         .size(12.5)
                         .color(MUTED),
                 );
@@ -4589,7 +4589,7 @@ impl App {
                 }
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("À l'import, chaque catégorie présente dans la sauvegarde (profils d'un appareil, réglages, piles, appui long, profils RGB, macros) remplace celle de cet ordinateur ; ce qui n'y est pas n'est pas modifié. Aucun réglage n'est envoyé aux appareils : les réglages importés s'appliqueront au prochain réveil de l'ordinateur ou en appliquant un profil.")
+                    RichText::new("À l'import, chaque catégorie présente dans la sauvegarde (profils d'un appareil, réglages, piles, appui long, profils RGB, macros) remplace celle de cet ordinateur ; ce qui n'y est pas n'est pas modifié. Aucun réglage n'est envoyé aux appareils : les réglages importés s'appliqueront au prochain démarrage de l'application, au réveil de l'ordinateur ou en appliquant un profil.")
                         .size(11.5)
                         .color(MUTED),
                 );
